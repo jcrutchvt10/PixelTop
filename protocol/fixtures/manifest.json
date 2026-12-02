@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "about": "Wire-protocol contract fixtures. Both sides' test suites validate every fixture against this manifest, so a renamed field, a changed version, or an undocumented extra key fails CI on the side that changed. See docs/PROTOCOL.md for prose.",
+  "kinds": [
+    "string",
+    "int",
+    "number",
+    "bool",
+    "string[]",
+    "object",
+    "object[]"
+  ],
+  "messages": [
+    {
+      "fixture": "host.hello.json",
+      "type": "host.hello",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string",
+        "version": "int"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "companion.hello.json",
+      "type": "companion.hello",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "version": "int",
+        "device": "string",
+        "android": "int",
+        "capabilities": "string[]"
+      },
+      "optional": {
+        "token": "string"
+      }
+    },
+    {
+      "fixture": "device.ping.json",
+      "type": "device.ping",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string",
+        "nonce": "string"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "device.pong.json",
+      "type": "device.pong",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "nonce": "string"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "volume.set.json",
+      "type": "volume.set",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string",
+        "stream": "int",
+        "index": "int"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "volume_update.json",
+      "type": "volume_update",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "streams": "object[]"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "apps.request_catalog.json",
+      "type": "apps.request_catalog",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string",
+        "known_icon_packages": "string[]",
+        "known_icon_hashes": "string[]"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "media.playpause.json",
+      "type": "media.playpause",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string"
+      },
+      "optional": {
+        "package": "string"
+      }
+    },
+    {
+      "fixture": "media.state.json",
+      "type": "media.state",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "package": "string",
+        "playing": "bool"
+      },
+      "optional": {
+        "title": "string",
+        "artist": "string",
+        "album": "string",
+        "position_ms": "int",
+        "duration_ms": "int",
+        "speed": "number",
+        "position_updated_at": "int",
+        "artwork_base64": "string"
+      }
+    },
+    {
+      "fixture": "notification.json",
+      "type": "notification",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "key": "string",
+        "package": "string",
+        "title": "string",
+        "text": "string",
+        "posted_at": "int",
+        "id": "int",
+        "removed": "bool",
+        "is_ongoing": "bool",
+        "replyable": "bool"
+      },
+      "optional": {
+        "category": "string",
+        "app_label": "string",
+        "group": "string"
+      }
+    },
+    {
+      "fixture": "notification.reply.json",
+      "type": "notification.reply",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string",
+        "key": "string",
+        "text": "string"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "battery_small.json",
+      "type": "battery_small",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "percentage": "int",
+        "charging": "bool",
+        "plugged": "string",
+        "battery_saver": "bool",
+        "states": "object"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "companion.permissions.json",
+      "type": "companion.permissions",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "level": "string",
+        "message": "string",
+        "timestamp": "int",
+        "data": "object"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "log.json",
+      "type": "log",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "level": "string",
+        "message": "string"
+      },
+      "optional": {}
+    }
+  ]
+}

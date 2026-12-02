@@ -13,6 +13,7 @@ import '../src/companion_server.dart';
 import '../src/companion_state.dart';
 import '../src/desktop_settings_service.dart';
 import '../src/engine_locator.dart';
+import '../src/protocol.dart';
 import '../src/scrcpy_manager.dart';
 import '../src/virtual_display_policy.dart';
 
@@ -770,7 +771,7 @@ class DexController extends ChangeNotifier {
   void _handleCompanionConnectionChanged(bool value) {
     if (value) {
       statusMessage = 'Companion connected.';
-      sendCompanionMessage({'type': 'host.hello', 'version': 1});
+      sendCompanionMessage(hostHelloFrame());
       sendCompanionMessage({
         'type': 'apps.request_catalog',
         'known_icon_packages': AppIconService.instance.packagesWithIcons,

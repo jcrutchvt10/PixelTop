@@ -1,0 +1,11 @@
+{
+  "type": "companion.permissions",
+  "level": "ok",
+  "message": "Notification access granted",
+  "timestamp": 1764590400000,
+  "data": {
+    "notification_access": true,
+    "post_notifications": true,
+    "battery_exempt": true
+  }
+}

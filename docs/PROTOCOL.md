@@ -48,3 +48,19 @@ immediately sends battery, volume, device-state and permission snapshots.
 `version` is an integer. Hosts and companions must ignore messages with a
 higher `version` than they understand, and must not fail the connection on
 unknown `type`s.
+
+## Contract fixtures
+
+The tables above are prose. The machine-checkable version of them is
+`protocol/fixtures/`: `manifest.json` declares every frame's `type`,
+direction, required fields and their kinds, and one JSON file per frame holds
+a representative sample. Nothing else is authoritative.
+
+Both halves replay the same directory with their own validators —
+`host/test/protocol_contract_test.dart` and
+`companion/app/src/test/java/com/androidex/companion/ProtocolContractTest.kt`
+— so renaming a field, changing a kind, or bumping `version` on one side only
+fails that side's suite instead of shipping two binaries that disagree.
+
+Adding a frame means adding the fixture *and* the manifest entry; the tests
+also assert the two agree, so a fixture with no manifest row is a failure.

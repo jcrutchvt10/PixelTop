@@ -1,0 +1,9 @@
+{
+  "type": "volume_update",
+  "streams": [
+    { "stream_name": "music", "current": 11, "max": 25, "available": true },
+    { "stream_name": "ring", "current": 4, "max": 7, "available": true },
+    { "stream_name": "notification", "current": 4, "max": 7, "available": true },
+    { "stream_name": "alarm", "current": 5, "max": 7, "available": true }
+  ]
+}

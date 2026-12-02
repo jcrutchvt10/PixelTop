@@ -1,0 +1,18 @@
+{
+  "type": "battery_small",
+  "percentage": 76,
+  "charging": false,
+  "plugged": "unplugged",
+  "battery_saver": false,
+  "states": {
+    "wifi": true,
+    "wifi_name": "home",
+    "bluetooth": true,
+    "bluetooth_name": "Headphones",
+    "mobile_data": false,
+    "airplane_mode": false,
+    "mute": false,
+    "rotation_lock": false,
+    "location": true
+  }
+}

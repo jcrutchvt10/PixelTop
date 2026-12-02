@@ -1,0 +1,7 @@
+{
+  "type": "companion.hello",
+  "version": 1,
+  "device": "Pixel 9 Pro XL",
+  "android": 37,
+  "capabilities": ["notifications", "volume", "ping", "media", "state"]
+}

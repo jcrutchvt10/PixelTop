@@ -1,0 +1,14 @@
+{
+  "type": "notification",
+  "key": "0|com.example.app|7|null|10123",
+  "package": "com.example.app",
+  "title": "Title",
+  "text": "Body",
+  "posted_at": 1764590400000,
+  "id": 7,
+  "removed": false,
+  "is_ongoing": false,
+  "category": "msg",
+  "app_label": "Example",
+  "replyable": true
+}

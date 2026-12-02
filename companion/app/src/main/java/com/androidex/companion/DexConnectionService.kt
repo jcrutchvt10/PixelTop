@@ -14,7 +14,6 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -164,17 +163,13 @@ class DexConnectionService : Service() {
     }
 
     private fun sendHello(webSocket: WebSocket) {
-        val hello = JSONObject()
-            .put("type", "companion.hello")
-            .put("version", 1)
-            .put("device", Build.MODEL ?: "unknown")
-            .put("android", Build.VERSION.SDK_INT)
-            .put("capabilities", JSONArray(listOf("notifications", "volume", "ping", "media", "state")))
-        val token = CompanionPrefs.authToken(this)
-        if (token.isNotBlank()) {
-            hello.put("token", token)
-        }
-        webSocket.send(hello.toString())
+        webSocket.send(
+            Protocol.hello(
+                device = Build.MODEL ?: "unknown",
+                android = Build.VERSION.SDK_INT,
+                token = CompanionPrefs.authToken(this),
+            ).toString(),
+        )
     }
 
     private fun handleHostMessage(text: String) {
@@ -264,12 +259,8 @@ class DexConnectionService : Service() {
         fun isConnected(): Boolean = instance?.socket != null
 
         fun start(context: Context) {
-            val intent = Intent(context, DexConnectionService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            // minSdk 26 means startForegroundService is always available.
+            context.startForegroundService(Intent(context, DexConnectionService::class.java))
         }
 
         fun stop(context: Context) {

@@ -1,0 +1,5 @@
+{
+  "type": "apps.request_catalog",
+  "known_icon_packages": ["com.android.chrome", "org.mozilla.firefox"],
+  "known_icon_hashes": ["a1b2c3", "d4e5f6"]
+}
