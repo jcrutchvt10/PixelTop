@@ -1,7 +1,7 @@
 From 419100617e610f1b5eb968c82266616736d9f459 Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 22:44:23 -0500
-Subject: [PATCH 6/9] upstream pr#7055: support launching apps on decorated
+Subject: [PATCH 06/10] upstream pr#7055: support launching apps on decorated
  Android 17 virtual displays
 
 ---

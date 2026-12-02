@@ -1,7 +1,8 @@
 From ca3044961edc60c1d6be7bce2a7c9cd2bbe6e69e Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 22:35:28 -0500
-Subject: [PATCH 5/9] androiddex: document rebase onto upstream dev (d838d9d0)
+Subject: [PATCH 05/10] androiddex: document rebase onto upstream dev
+ (d838d9d0)
 
 ---
  ANDROIDDEX-FORK.md | 32 ++++++++++++++++++++++----------

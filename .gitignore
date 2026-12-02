@@ -1,5 +1,5 @@
 # --- scrcpy fork -------------------------------------------------------
-# scrcpy/ is a nested git repository (upstream Genymobile/scrcpy + 9 local
+# scrcpy/ is a nested git repository (upstream Genymobile/scrcpy + 10 local
 # commits). It is tracked by its own history, not by this repository.
 # The local commits are exported as a patch series under patches/scrcpy-fork/
 # so this repository alone can rebuild the fork from a clean upstream clone.

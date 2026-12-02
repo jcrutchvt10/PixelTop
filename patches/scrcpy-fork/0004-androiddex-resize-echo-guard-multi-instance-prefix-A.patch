@@ -1,7 +1,7 @@
 From d3a829a97b02146dc262f09008236e56a435e95a Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 22:34:12 -0500
-Subject: [PATCH 4/9] androiddex: resize echo guard, multi-instance & prefix,
+Subject: [PATCH 04/10] androiddex: resize echo guard, multi-instance & prefix,
  ANRDDX log line
 
 ---

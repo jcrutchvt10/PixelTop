@@ -1,0 +1,81 @@
+From b4854805dad64ea694ccf7c9a4d607806f6c4d01 Mon Sep 17 00:00:00 2001
+From: AndroidDexOpen <androiddexopen@localhost>
+Date: Tue, 1 Dec 2026 21:09:53 -0500
+Subject: [PATCH 10/10] androiddex: ignore activity size restrictions on API
+ 34+ virtual displays
+
+Build the virtual display from a VirtualDisplayConfig instead of the legacy
+createVirtualDisplay overload, and on API 36+ set
+setIgnoreActivitySizeRestrictions(true) reflectively.
+
+Without this, an app that declares resizeableActivity=false is letterboxed at
+its preferred size inside the virtual display, so the window cannot use the
+space the embedder gives it -- which defeats --flex-display for exactly the
+apps that need it most.
+---
+ .../genymobile/scrcpy/AndroidVersions.java    |  1 +
+ .../scrcpy/wrappers/DisplayManager.java       | 29 +++++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/server/src/main/java/com/genymobile/scrcpy/AndroidVersions.java b/server/src/main/java/com/genymobile/scrcpy/AndroidVersions.java
+index 37574df..03e9bcf 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/AndroidVersions.java
++++ b/server/src/main/java/com/genymobile/scrcpy/AndroidVersions.java
+@@ -28,6 +28,7 @@ public final class AndroidVersions {
+     public static final int API_33_ANDROID_13 = Build.VERSION_CODES.TIRAMISU;
+     public static final int API_34_ANDROID_14 = Build.VERSION_CODES.UPSIDE_DOWN_CAKE;
+     public static final int API_35_ANDROID_15 = Build.VERSION_CODES.VANILLA_ICE_CREAM;
++    public static final int API_36_ANDROID_16 = 36;
+     public static final int API_37_ANDROID_17 = 37;
+ 
+ }
+diff --git a/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java b/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java
+index 1be04c3..8c52081 100644
+--- a/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java
++++ b/server/src/main/java/com/genymobile/scrcpy/wrappers/DisplayManager.java
+@@ -11,6 +11,8 @@ import android.annotation.SuppressLint;
+ import android.annotation.TargetApi;
+ import android.content.Context;
+ import android.hardware.display.VirtualDisplay;
++import android.hardware.display.VirtualDisplayConfig;
++import android.os.Build;
+ import android.os.Handler;
+ import android.view.Display;
+ import android.view.Surface;
+@@ -178,9 +180,36 @@ public final class DisplayManager {
+                 Context.class);
+         ctor.setAccessible(true);
+         android.hardware.display.DisplayManager dm = ctor.newInstance(FakeContext.get());
++        if (Build.VERSION.SDK_INT >= AndroidVersions.API_34_ANDROID_14) {
++            return createVirtualDisplayWithConfig(dm, name, width, height, dpi, surface, flags);
++        }
+         return dm.createVirtualDisplay(name, width, height, dpi, surface, flags);
+     }
+ 
++    @TargetApi(AndroidVersions.API_34_ANDROID_14)
++    private static VirtualDisplay createVirtualDisplayWithConfig(
++            android.hardware.display.DisplayManager dm,
++            String name,
++            int width,
++            int height,
++            int dpi,
++            Surface surface,
++            int flags) {
++        VirtualDisplayConfig.Builder builder = new VirtualDisplayConfig.Builder(name, width, height, dpi)
++                .setSurface(surface)
++                .setFlags(flags);
++        if (Build.VERSION.SDK_INT >= AndroidVersions.API_36_ANDROID_16) {
++            try {
++                VirtualDisplayConfig.Builder.class
++                        .getMethod("setIgnoreActivitySizeRestrictions", boolean.class)
++                        .invoke(builder, true);
++            } catch (ReflectiveOperationException e) {
++                Ln.w("Could not set ignoreActivitySizeRestrictions on VirtualDisplayConfig", e);
++            }
++        }
++        return dm.createVirtualDisplay(builder.build());
++    }
++
+     private Method getRequestDisplayPowerMethod() throws NoSuchMethodException {
+         if (requestDisplayPowerMethod == null) {
+             requestDisplayPowerMethod = manager.getClass().getMethod("requestDisplayPower", int.class, boolean.class);

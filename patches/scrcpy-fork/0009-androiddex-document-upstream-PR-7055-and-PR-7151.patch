@@ -1,7 +1,7 @@
 From 006489bbce491f7b6728864903671b68200eb5a8 Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 22:45:18 -0500
-Subject: [PATCH 9/9] androiddex: document upstream PR #7055 and PR #7151
+Subject: [PATCH 09/10] androiddex: document upstream PR #7055 and PR #7151
 
 ---
  ANDROIDDEX-FORK.md | 21 ++++++++++++++++-----

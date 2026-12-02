@@ -1,7 +1,7 @@
 From 4a29d337c933eef1c50557f80206461d709071ab Mon Sep 17 00:00:00 2001
 From: MohamadSabree8 <mohamadsabree8@gmail.com>
 Date: Mon, 2 Nov 2026 13:43:51 +0200
-Subject: [PATCH 8/9] Match the key-up to its key-down for forwarded and
+Subject: [PATCH 08/10] Match the key-up to its key-down for forwarded and
  swallowed keys
 
 The shortcut branch classifies each edge of a chord from that edge's own
