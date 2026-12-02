@@ -20,7 +20,7 @@ class Win32Job {
   static const _jobObjectLimitKillOnJobClose = 0x2000;
   static const _processTerminate = 0x0001;
   static const _processSetQuota = 0x0100;
-  static const _synchronize = 0x200000;
+  static const _processQueryLimitedInformation = 0x1000;
 
   final _kernel32 = DynamicLibrary.open('kernel32.dll');
   late final _createJobObjectW = _kernel32.lookupFunction<
@@ -33,6 +33,8 @@ class Win32Job {
       'AssignProcessToJobObject');
   late final _openProcess = _kernel32.lookupFunction<
       _OpenProcessNative, _OpenProcess>('OpenProcess');
+  late final _isProcessInJob = _kernel32.lookupFunction<
+      _IsProcessInJobNative, _IsProcessInJob>('IsProcessInJob');
   late final _closeHandle =
       _kernel32.lookupFunction<_CloseHandleNative, _CloseHandle>('CloseHandle');
 
@@ -67,13 +69,43 @@ class Win32Job {
 
   /// Put a child process (by pid) into the kill-on-close job. Safe to call on
   /// any process; returns false when the assignment failed.
+  ///
+  /// The access mask is exactly what AssignProcessToJobObject documents —
+  /// PROCESS_TERMINATE and PROCESS_SET_QUOTA. Do not add anything to it: it
+  /// used to include 0x00200000 labelled SYNCHRONIZE, which is not a defined
+  /// access right (SYNCHRONIZE is 0x00100000), and OpenProcess then failed
+  /// outright, so no engine child was ever actually placed in the job.
   bool assignChild(int pid) {
     final handle = _jobHandle;
     if (handle == null || handle == 0) return false;
-    final process = _openProcess(_processTerminate | _processSetQuota | _synchronize, 0, pid);
+    final process = _openProcess(_processTerminate | _processSetQuota, 0, pid);
     if (process == 0) return false;
     try {
       return _assignProcessToJobObject(handle, process) != 0;
+    } finally {
+      _closeHandle(process);
+    }
+  }
+
+  /// Whether [pid] is a member of this job right now.
+  ///
+  /// [assignChild] returning true only means the call was accepted; this asks
+  /// the kernel whether the process is actually in the job, which is what the
+  /// kill-on-close guarantee rests on. Read-only, and safe on a pid that has
+  /// already exited (reports false).
+  bool containsProcess(int pid) {
+    final handle = _jobHandle;
+    if (handle == null || handle == 0) return false;
+    final process = _openProcess(_processQueryLimitedInformation, 0, pid);
+    if (process == 0) return false;
+    try {
+      final result = calloc<Int32>();
+      try {
+        if (_isProcessInJob(process, handle, result) == 0) return false;
+        return result.value != 0;
+      } finally {
+        calloc.free(result);
+      }
     } finally {
       _closeHandle(process);
     }
@@ -97,6 +129,10 @@ typedef _AssignProcessToJobObject = int Function(int hJob, int hProcess);
 typedef _OpenProcessNative = IntPtr Function(
     Uint32 dwAccess, Int32 inherit, Uint32 pid);
 typedef _OpenProcess = int Function(int dwAccess, int inherit, int pid);
+
+typedef _IsProcessInJobNative = Int32 Function(
+    IntPtr process, IntPtr job, Pointer<Int32> result);
+typedef _IsProcessInJob = int Function(int process, int job, Pointer<Int32> result);
 
 typedef _CloseHandleNative = Int32 Function(IntPtr hObject);
 typedef _CloseHandle = int Function(int hObject);

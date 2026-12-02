@@ -10,15 +10,25 @@ void main() {
     final job = Win32Job.instance;
     expect(job.create(), isTrue, reason: 'CreateJobObjectW + SetInformationJobObject');
 
-    final p = await Process.start('cmd.exe', ['/c', 'timeout', '/t', '20']);
-    final assigned = job.assignChild(p.pid);
-    expect(assigned, isTrue, reason: 'AssignProcessToJobObject for pid ${p.pid}');
+    // The child must still be alive when it is assigned, which rules out
+    // anything console-bound: Process.start gives the child pipes, and
+    // `timeout` reacts to that by exiting at once with "Input redirection is
+    // not supported", after which AssignProcessToJobObject fails on a dead
+    // pid. `ping` keeps running with redirected stdio, so the assignment is
+    // the only thing under test.
+    final p = await Process.start('ping.exe', ['-n', '30', '127.0.0.1']);
+    try {
+      expect(job.assignChild(p.pid), isTrue,
+          reason: 'AssignProcessToJobObject for pid ${p.pid}');
 
-    // Process should die when its (only keep-alive) handle chain ends:
-    // simulate host death by exiting — can't in a test, so instead verify the
-    // assignment worked by checking TerminateProcess-style semantics: the job
-    // kill-on-close only fires at process exit, which the test runner does
-    // after the suite. Here we just assert the API returned success.
-    p.kill();
+      // The return code only says the call was accepted. Ask the kernel
+      // whether the process is really a member, which is what the
+      // kill-on-close guarantee actually rests on.
+      expect(job.containsProcess(p.pid), isTrue,
+          reason: 'IsProcessInJob for pid ${p.pid}');
+    } finally {
+      p.kill();
+      await p.exitCode;
+    }
   });
 }
