@@ -1,0 +1,173 @@
+From 57a939e0b2c80e60c6d1578b0f9cc3f59e532c88 Mon Sep 17 00:00:00 2001
+From: Android Dex <dev@localhost>
+Date: Tue, 3 Nov 2026 12:10:06 -0500
+Subject: [PATCH 1/9] rebrand window/app strings to Android Dex; add fork notes
+
+---
+ ANDROIDDEX-FORK.md    | 41 +++++++++++++++++++++++++++++
+ app/scrcpy-windows.rc |  6 ++---
+ app/src/main.c        |  2 +-
+ app/src/sdl_hints.c   |  2 +-
+ gradle-build.log      | 60 +++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 106 insertions(+), 5 deletions(-)
+ create mode 100644 ANDROIDDEX-FORK.md
+ create mode 100644 gradle-build.log
+
+diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
+new file mode 100644
+index 0000000..01ef820
+--- /dev/null
++++ b/ANDROIDDEX-FORK.md
+@@ -0,0 +1,41 @@
++# Android Dex — scrcpy fork
++
++This is a fork of [genymobile/scrcpy](https://github.com/genymobile/scrcpy)
++(v5.0.1) used as the screen/control engine for Android Dex. scrcpy is
++distributed under the Apache License 2.0 (see `LICENSE`); upstream copyright
++notices are retained.
++
++## Why a fork
++
++Android Dex launches one scrcpy process per virtual display (one per Android
++window). We maintain a fork so our Windows build can be rebuilt
++deterministically with our branding and so server-side patches can land here
++when the upstream protocol is not enough.
++
++## Patches vs upstream v5.0.1
++
++1. `app/src/main.c` — terminal title set to `Android Dex`.
++2. `app/src/sdl_hints.c` — `SDL_HINT_APP_NAME` set to `Android Dex`.
++3. `app/scrcpy-windows.rc` — Windows version resource strings rebranded.
++
++No protocol, wire-format, or option changes yet. The server APK under
++`release/` is expected to be wire-compatible with upstream v5.0.1 clients; do
++not bump `versionName` without a matching client release.
++
++## How to rebuild
++
++Windows (cross-compiled from Linux, the same path upstream releases use):
++
++```bash
++apt install mingw-w64 mingw-w64-tools libz-mingw-w64-dev nasm make cmake curl
++./release/build_windows.sh 64   # writes the client into release/work/build-win64/dist
++./gradlew.bat :server:assembleRelease  # server; needs JDK 17+ and the Android SDK
++```
++
++The resulting `scrcpy.exe` and `scrcpy-server` are dropped into
++`AndroidDexOpen/dist/` by the release packaging script in this repository.
++
++## Upstream
++
++- `master` → upstream release branch; `dev` → upstream development.
++- Rebase our `androiddex` branch onto upstream before every release.
+diff --git a/app/scrcpy-windows.rc b/app/scrcpy-windows.rc
+index a7a5c87..a074127 100644
+--- a/app/scrcpy-windows.rc
++++ b/app/scrcpy-windows.rc
+@@ -8,11 +8,11 @@ BEGIN
+   BEGIN
+     BLOCK "040904E4"
+     BEGIN
+-      VALUE "FileDescription", "Display and control your Android device"
++      VALUE "FileDescription", "Android Dex - display and control your Android device"
+       VALUE "InternalName", "scrcpy"
+-      VALUE "LegalCopyright", "Romain Vimont, Genymobile"
++      VALUE "LegalCopyright", "Romain Vimont, Genymobile (upstream); Android Dex contributors"
+       VALUE "OriginalFilename", "scrcpy.exe"
+-      VALUE "ProductName", "scrcpy"
++      VALUE "ProductName", "Android Dex"
+       VALUE "ProductVersion", "5.0.1"
+     END
+   END
+diff --git a/app/src/main.c b/app/src/main.c
+index 89d7829..6c245dc 100644
+--- a/app/src/main.c
++++ b/app/src/main.c
+@@ -60,7 +60,7 @@ main_scrcpy(int argc, char *argv[]) {
+ 
+     if (args.opts.update_terminal_title) {
+         sc_term_save_title();
+-        sc_term_set_title("scrcpy");
++        sc_term_set_title("Android Dex");
+         term_title_saved = true;
+     }
+ 
+diff --git a/app/src/sdl_hints.c b/app/src/sdl_hints.c
+index f90dc01..71f7d36 100644
+--- a/app/src/sdl_hints.c
++++ b/app/src/sdl_hints.c
+@@ -9,7 +9,7 @@ sc_sdl_set_hints(const char *render_driver, bool disable_screensaver) {
+     }
+ 
+     // App name used in various contexts (such as PulseAudio)
+-    if (!SDL_SetHint(SDL_HINT_APP_NAME, "scrcpy")) {
++    if (!SDL_SetHint(SDL_HINT_APP_NAME, "Android Dex")) {
+         LOGW("Could not set app name");
+     }
+ 
+diff --git a/gradle-build.log b/gradle-build.log
+new file mode 100644
+index 0000000..c0dd566
+--- /dev/null
++++ b/gradle-build.log
+@@ -0,0 +1,60 @@
++Calculating task graph as configuration cache cannot be reused because environment variable 'ANDROID_SDK_ROOT' has changed.
++> Task :server:generateReleaseAssets UP-TO-DATE
++> Task :server:preBuild UP-TO-DATE
++> Task :server:preReleaseBuild UP-TO-DATE
++> Task :server:extractProguardFiles UP-TO-DATE
++> Task :server:javaPreCompileRelease UP-TO-DATE
++> Task :server:compileReleaseAidl UP-TO-DATE
++> Task :server:checkReleaseDuplicateClasses UP-TO-DATE
++> Task :server:generateReleaseResources UP-TO-DATE
++> Task :server:generateReleaseBuildConfig UP-TO-DATE
++> Task :server:createReleaseCompatibleScreenManifests UP-TO-DATE
++> Task :server:extractDeepLinksRelease UP-TO-DATE
++> Task :server:checkReleaseAarMetadata UP-TO-DATE
++> Task :server:extractReleaseVersionControlInfo UP-TO-DATE
++> Task :server:mapReleaseSourceSetPaths UP-TO-DATE
++> Task :server:desugarReleaseFileDependencies UP-TO-DATE
++> Task :server:writeReleaseAppMetadata UP-TO-DATE
++> Task :server:writeReleaseSigningConfigVersions UP-TO-DATE
++> Task :server:processReleaseNavigationResources UP-TO-DATE
++> Task :server:mergeReleaseStartupProfile UP-TO-DATE
++> Task :server:mergeReleaseArtProfile UP-TO-DATE
++> Task :server:collectReleaseDependencies UP-TO-DATE
++> Task :server:sdkReleaseDependencyData UP-TO-DATE
++> Task :server:processReleaseMainManifest UP-TO-DATE
++> Task :server:processReleaseManifest UP-TO-DATE
++> Task :server:mergeReleaseAssets UP-TO-DATE
++> Task :server:mergeReleaseJniLibFolders UP-TO-DATE
++> Task :server:processReleaseManifestForPackage UP-TO-DATE
++> Task :server:compileReleaseNavigationResources UP-TO-DATE
++> Task :server:compressReleaseAssets UP-TO-DATE
++> Task :server:mergeReleaseNativeLibs NO-SOURCE
++> Task :server:mergeExtDexRelease UP-TO-DATE
++> Task :server:packageReleaseResources UP-TO-DATE
++> Task :server:mergeReleaseResources UP-TO-DATE
++> Task :server:stripReleaseDebugSymbols NO-SOURCE
++> Task :server:parseReleaseLocalResources UP-TO-DATE
++> Task :server:extractReleaseNativeSymbolTables NO-SOURCE
++> Task :server:mergeReleaseNativeDebugMetadata NO-SOURCE
++> Task :server:generateReleaseRFile UP-TO-DATE
++> Task :server:processReleaseResources UP-TO-DATE
++> Task :server:optimizeReleaseResources UP-TO-DATE
++> Task :server:compileReleaseKotlin NO-SOURCE
++> Task :server:processReleaseJavaRes NO-SOURCE
++> Task :server:compileReleaseJavaWithJavac UP-TO-DATE
++> Task :server:mergeReleaseJavaResource UP-TO-DATE
++> Task :server:dexBuilderRelease UP-TO-DATE
++> Task :server:generateReleaseLintVitalReportModel UP-TO-DATE
++> Task :server:mergeReleaseGlobalSynthetics UP-TO-DATE
++> Task :server:mergeDexRelease UP-TO-DATE
++> Task :server:lintVitalAnalyzeRelease UP-TO-DATE
++> Task :server:compileReleaseArtProfile UP-TO-DATE
++> Task :server:lintVitalReportRelease UP-TO-DATE
++> Task :server:lintVitalRelease
++> Task :server:packageRelease UP-TO-DATE
++> Task :server:assembleRelease UP-TO-DATE
++> Task :server:createReleaseApkListingFileRedirect UP-TO-DATE
++
++BUILD SUCCESSFUL in 5s
++45 actionable tasks: 1 executed, 44 up-to-date
++Configuration cache entry stored.

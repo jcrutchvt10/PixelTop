@@ -1,0 +1,86 @@
+From 9b302bfae00c094da9a0269b6e69daa0aba71dc3 Mon Sep 17 00:00:00 2001
+From: Android Dex <dev@localhost>
+Date: Tue, 3 Nov 2026 12:10:13 -0500
+Subject: [PATCH 2/9] drop local build log
+
+---
+ .gitignore       |  1 +
+ gradle-build.log | 60 ------------------------------------------------
+ 2 files changed, 1 insertion(+), 60 deletions(-)
+ delete mode 100644 gradle-build.log
+
+diff --git a/.gitignore b/.gitignore
+index 26d977a..e61f1ad 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -8,3 +8,4 @@ build/
+ /x/
+ local.properties
+ /scrcpy-server
++gradle-build.log
+diff --git a/gradle-build.log b/gradle-build.log
+deleted file mode 100644
+index c0dd566..0000000
+--- a/gradle-build.log
++++ /dev/null
+@@ -1,60 +0,0 @@
+-Calculating task graph as configuration cache cannot be reused because environment variable 'ANDROID_SDK_ROOT' has changed.
+-> Task :server:generateReleaseAssets UP-TO-DATE
+-> Task :server:preBuild UP-TO-DATE
+-> Task :server:preReleaseBuild UP-TO-DATE
+-> Task :server:extractProguardFiles UP-TO-DATE
+-> Task :server:javaPreCompileRelease UP-TO-DATE
+-> Task :server:compileReleaseAidl UP-TO-DATE
+-> Task :server:checkReleaseDuplicateClasses UP-TO-DATE
+-> Task :server:generateReleaseResources UP-TO-DATE
+-> Task :server:generateReleaseBuildConfig UP-TO-DATE
+-> Task :server:createReleaseCompatibleScreenManifests UP-TO-DATE
+-> Task :server:extractDeepLinksRelease UP-TO-DATE
+-> Task :server:checkReleaseAarMetadata UP-TO-DATE
+-> Task :server:extractReleaseVersionControlInfo UP-TO-DATE
+-> Task :server:mapReleaseSourceSetPaths UP-TO-DATE
+-> Task :server:desugarReleaseFileDependencies UP-TO-DATE
+-> Task :server:writeReleaseAppMetadata UP-TO-DATE
+-> Task :server:writeReleaseSigningConfigVersions UP-TO-DATE
+-> Task :server:processReleaseNavigationResources UP-TO-DATE
+-> Task :server:mergeReleaseStartupProfile UP-TO-DATE
+-> Task :server:mergeReleaseArtProfile UP-TO-DATE
+-> Task :server:collectReleaseDependencies UP-TO-DATE
+-> Task :server:sdkReleaseDependencyData UP-TO-DATE
+-> Task :server:processReleaseMainManifest UP-TO-DATE
+-> Task :server:processReleaseManifest UP-TO-DATE
+-> Task :server:mergeReleaseAssets UP-TO-DATE
+-> Task :server:mergeReleaseJniLibFolders UP-TO-DATE
+-> Task :server:processReleaseManifestForPackage UP-TO-DATE
+-> Task :server:compileReleaseNavigationResources UP-TO-DATE
+-> Task :server:compressReleaseAssets UP-TO-DATE
+-> Task :server:mergeReleaseNativeLibs NO-SOURCE
+-> Task :server:mergeExtDexRelease UP-TO-DATE
+-> Task :server:packageReleaseResources UP-TO-DATE
+-> Task :server:mergeReleaseResources UP-TO-DATE
+-> Task :server:stripReleaseDebugSymbols NO-SOURCE
+-> Task :server:parseReleaseLocalResources UP-TO-DATE
+-> Task :server:extractReleaseNativeSymbolTables NO-SOURCE
+-> Task :server:mergeReleaseNativeDebugMetadata NO-SOURCE
+-> Task :server:generateReleaseRFile UP-TO-DATE
+-> Task :server:processReleaseResources UP-TO-DATE
+-> Task :server:optimizeReleaseResources UP-TO-DATE
+-> Task :server:compileReleaseKotlin NO-SOURCE
+-> Task :server:processReleaseJavaRes NO-SOURCE
+-> Task :server:compileReleaseJavaWithJavac UP-TO-DATE
+-> Task :server:mergeReleaseJavaResource UP-TO-DATE
+-> Task :server:dexBuilderRelease UP-TO-DATE
+-> Task :server:generateReleaseLintVitalReportModel UP-TO-DATE
+-> Task :server:mergeReleaseGlobalSynthetics UP-TO-DATE
+-> Task :server:mergeDexRelease UP-TO-DATE
+-> Task :server:lintVitalAnalyzeRelease UP-TO-DATE
+-> Task :server:compileReleaseArtProfile UP-TO-DATE
+-> Task :server:lintVitalReportRelease UP-TO-DATE
+-> Task :server:lintVitalRelease
+-> Task :server:packageRelease UP-TO-DATE
+-> Task :server:assembleRelease UP-TO-DATE
+-> Task :server:createReleaseApkListingFileRedirect UP-TO-DATE
+-
+-BUILD SUCCESSFUL in 5s
+-45 actionable tasks: 1 executed, 44 up-to-date
+-Configuration cache entry stored.

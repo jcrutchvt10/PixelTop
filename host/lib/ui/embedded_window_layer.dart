@@ -1,0 +1,819 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../src/app_data_paths.dart';
+import '../src/dex_controller.dart';
+import '../src/scrcpy_manager.dart';
+import '../src/win32_window_service.dart';
+import 'desktop_widgets.dart';
+
+class EmbeddedWindowLayer extends StatefulWidget {
+  const EmbeddedWindowLayer({super.key, required this.controller, this.underlay, this.overlayVisible});
+
+  final DexController controller;
+  final Widget? underlay;
+
+  /// True while a full-screen Flutter overlay (drawer, settings, companion
+  /// panel) is open. Native child HWNDs always paint above Flutter content,
+  /// so the children must be hidden for the overlay to be usable.
+  final ValueListenable<bool>? overlayVisible;
+
+  @override
+  State<EmbeddedWindowLayer> createState() => _EmbeddedWindowLayerState();
+}
+
+class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
+  final _bounds = <String, WindowBounds>{};
+  final _packageBounds = <String, WindowBounds>{};
+  final _hwnds = <String, int>{};
+  final _embedded = <String, bool>{};
+  final _hidden = <String, bool>{};
+  final _zOrder = <String>[];
+  final _searchAttempts = <String, int>{};
+  final _lastPhysical = <String, _PhysicalRect>{};
+  final _embedFailed = <String>{};
+  Size _canvasSize = Size.zero;
+  Timer? _retryTimer;
+  bool _loaded = false;
+  bool _postFrameSyncScheduled = false;
+  bool _overlaysOpen = false;
+
+  DexController get controller => widget.controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBounds();
+    final host = Win32WindowService.findHostWindow();
+    if (host != null) {
+      Win32WindowService.installKeyboardFocusBridge(host);
+    }
+    widget.overlayVisible?.addListener(_handleOverlayVisible);
+    _overlaysOpen = widget.overlayVisible?.value ?? false;
+    _retryTimer = Timer.periodic(const Duration(milliseconds: 750), (_) => _tryEmbedPending());
+    // Focus requests from the mouse hook are drained by a one-shot timer the
+    // hook itself schedules (Win32WindowService.drainPendingFocus).
+  }
+
+  void _handleOverlayVisible() {
+    final open = widget.overlayVisible?.value ?? false;
+    if (open == _overlaysOpen) return;
+    _overlaysOpen = open;
+    // Hide/show embedded children. Windows the user minimized stay hidden.
+    for (final id in _hwnds.keys) {
+      if (_hidden[id] == true) continue;
+      final hwnd = _hwnds[id];
+      if (hwnd != null) {
+        Win32WindowService.setChildVisible(hwnd, !open);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    widget.overlayVisible?.removeListener(_handleOverlayVisible);
+    Win32WindowService.disposeKeyboardFocusBridge();
+    super.dispose();
+  }
+
+  Future<void> _loadBounds() async {
+    try {
+      final file = _stateFile();
+      if (await file.exists()) {
+        final data = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+        for (final entry in data.entries) {
+          final value = entry.value;
+          if (value is Map<String, dynamic>) {
+            _packageBounds[entry.key] = WindowBounds.fromJson(value);
+          }
+        }
+      }
+    } catch (_) {
+      // A corrupt bounds file should never prevent the desktop from starting.
+    }
+    if (mounted) setState(() => _loaded = true);
+  }
+
+  File _stateFile() => AppDataPaths.windowBounds();
+
+  Future<void> _saveBounds() async {
+    try {
+      final serializable = <String, dynamic>{};
+      for (final entry in _packageBounds.entries) {
+        serializable[entry.key] = entry.value.toJson();
+      }
+      await _stateFile().writeAsString(const JsonEncoder.withIndent('  ').convert(serializable));
+    } catch (_) {
+      // Non-fatal; bounds are a convenience feature.
+    }
+  }
+
+  void _updateFocusTarget(String windowId, int hwnd, _PhysicalRect physical, int hostHwnd) {
+    if (!Win32WindowService.isSupported) return;
+    final origin = Win32WindowService.clientOrigin(hostHwnd);
+    Win32WindowService.setFocusTarget(
+      hwnd,
+      left: origin.x + physical.x,
+      top: origin.y + physical.y,
+      right: origin.x + physical.x + physical.width,
+      bottom: origin.y + physical.y + physical.height,
+    );
+  }
+
+  bool _syncLayerState(List<RunningWindow> windows) {
+    final currentIds = windows.map((w) => w.id).toSet();
+    final hadEmbedded = _hwnds.keys.toSet();
+    final removed = _hwnds.keys.where((id) => !currentIds.contains(id)).toList();
+    for (final id in removed) {
+      final hwnd = _hwnds[id];
+      if (hwnd != null) Win32WindowService.removeFocusTarget(hwnd);
+    }
+    _hwnds.removeWhere((id, _) => !currentIds.contains(id));
+    _embedded.removeWhere((id, _) => !currentIds.contains(id));
+    _hidden.removeWhere((id, _) => !currentIds.contains(id));
+    _searchAttempts.removeWhere((id, _) => !currentIds.contains(id));
+    _lastPhysical.removeWhere((id, _) => !currentIds.contains(id));
+    _embedFailed.removeWhere((id) => !currentIds.contains(id));
+    _zOrder.removeWhere((id) => !currentIds.contains(id));
+    var changed = false;
+    for (final window in windows) {
+      if (!_zOrder.contains(window.id)) {
+        _zOrder.add(window.id);
+        changed = true;
+      }
+      if (!_bounds.containsKey(window.id)) {
+        _bounds[window.id] = _defaultBounds(window);
+        changed = true;
+      }
+    }
+    if (hadEmbedded.difference(_hwnds.keys.toSet()).isNotEmpty) {
+      changed = true;
+    }
+    return changed;
+  }
+
+  WindowBounds _defaultBounds(RunningWindow window, {Size? canvas}) {
+    final package = window.package;
+    final existing = package == null ? null : _packageBounds[package];
+    if (existing != null) return existing;
+    final width = math.min(760.0, (canvas?.width ?? 1280.0) * 0.55);
+    final height = math.min(500.0, (canvas?.height ?? 800.0) * 0.58);
+    final index = _bounds.length;
+    return WindowBounds(x: 90 + index * 36, y: 88 + index * 32, width: width, height: height, maximized: false);
+  }
+
+  void _setBounds(RunningWindow window, WindowBounds bounds) {
+    // Clamp in exactly one place so the Flutter card, the native child
+    // window, the focus rect and the persisted state all agree.
+    var clamped = bounds;
+    if (_canvasSize != Size.zero && !clamped.maximized) {
+      final maxX = math.max(0.0, _canvasSize.width - 120);
+      final maxY = math.max(0.0, _canvasSize.height - 70);
+      clamped = bounds.copyWith(
+        x: bounds.x.clamp(0.0, maxX).toDouble(),
+        y: bounds.y.clamp(0.0, maxY).toDouble(),
+      );
+    }
+    setState(() {
+      _bounds[window.id] = clamped;
+      final package = window.package;
+      if (package != null) _packageBounds[package] = clamped;
+    });
+    // Drag/resize commit: the single point where a size event is posted, so
+    // SDL (and --flex-display) see one resize per interaction, not one per
+    // frame.
+    _moveNative(window, clamped, interactive: false);
+    _saveBounds();
+  }
+
+  Future<void> _tryEmbedPending() async {
+    if (!_loaded || !mounted) return;
+    final windows = controller.openWindows;
+    // Cheap idle path: nothing to embed and nothing changed → no EnumWindows,
+    // no SetWindowPos, no setState. This timer runs every 750 ms forever.
+    final pendingEmbed = windows.any((w) => _embedded[w.id] != true && !_embedFailed.contains(w.id));
+    if (!pendingEmbed && windows.length == _hwnds.length) return;
+    _syncLayerState(windows);
+    _syncNativeBounds(windows);
+    var changed = false;
+    for (final window in windows) {
+      if (_embedded[window.id] == true || _embedFailed.contains(window.id)) continue;
+      final attempts = (_searchAttempts[window.id] ?? 0) + 1;
+      _searchAttempts[window.id] = attempts;
+      if (attempts > 40) {
+        _embedFailed.add(window.id);
+        changed = true;
+        continue;
+      }
+      if (attempts < 2) continue;
+      final hwnd = Win32WindowService.findWindowForProcess(window.process.pid);
+      if (hwnd != null) {
+        final host = Win32WindowService.findHostWindow();
+        if (host != null) {
+          Win32WindowService.prepareHostWindow(host);
+          final bounds = _bounds[window.id] ?? _defaultBounds(window);
+          final physical = _toPhysical(bounds, context);
+          changed = Win32WindowService.embedChild(hwnd, host, x: physical.x, y: physical.y, width: physical.width, height: physical.height) || changed;
+          if (changed) {
+            _hwnds[window.id] = hwnd;
+            window.hwnd = hwnd;
+            _embedded[window.id] = true;
+            _searchAttempts.remove(window.id);
+            Win32WindowService.bringChildToFront(hwnd);
+            _updateFocusTarget(window.id, hwnd, physical, host);
+            controller.setFocusedWindow(window.id);
+            // Engine owns geometry (--flex-display). This only applies the
+            // per-display windowing policy/density, once.
+            controller.syncVirtualDisplayForWindow(window);
+          }
+        }
+      }
+    }
+    if (changed && mounted) setState(() {});
+  }
+
+  _PhysicalRect _toPhysical(WindowBounds bounds, BuildContext context) {
+    const titleHeight = 38.0;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    // After SetParent the scrcpy HWND is a child of the Flutter host, so
+    // SetWindowPos uses client-relative coordinates (the same space as this layer).
+    int even(int value) => value < 2 ? 2 : value & ~1;
+    return _PhysicalRect(
+      x: (bounds.x * dpr).round(),
+      y: ((bounds.y + titleHeight) * dpr).round(),
+      width: even((bounds.width * dpr).round()),
+      height: even(((bounds.height - titleHeight).clamp(2.0, double.infinity) * dpr).round()),
+    );
+  }
+
+  void _moveNative(RunningWindow window, WindowBounds bounds, {bool interactive = true}) {
+    final hwnd = _hwnds[window.id];
+    if (hwnd == null) return;
+    // The scrcpy process can die at any moment (adb drop); never mutate a
+    // stale/recycled HWND.
+    if (!Win32WindowService.isLiveChildOf(hwnd, window.process.pid)) {
+      _hwnds.remove(window.id);
+      _embedded[window.id] = false;
+      Win32WindowService.removeFocusTarget(hwnd);
+      return;
+    }
+    final physical = _toPhysical(bounds, context);
+    final previous = _lastPhysical[window.id];
+    if (previous == physical) return;
+    _lastPhysical[window.id] = physical;
+    // Interactive drags never post a size event (resize storm); the commit in
+    // _setBounds posts it exactly once.
+    Win32WindowService.moveChild(
+      hwnd,
+      x: physical.x,
+      y: physical.y,
+      width: physical.width,
+      height: physical.height,
+      postSizeEvent: !interactive,
+    );
+    final host = Win32WindowService.findHostWindow();
+    if (host != null) {
+      _updateFocusTarget(window.id, hwnd, physical, host);
+    }
+  }
+
+  void _bringToFront(RunningWindow window) {
+    // Sibling z-order only changes through our own actions, so raising is
+    // done here and after embedding — never on a timer.
+    final hwnd = _hwnds[window.id];
+    if (hwnd != null) {
+      Win32WindowService.bringChildToFront(hwnd);
+      if (Win32WindowService.isSupported) {
+        Win32WindowService.applyForeignFocus(hwnd);
+      }
+    }
+    setState(() {
+      _zOrder.remove(window.id);
+      _zOrder.add(window.id);
+    });
+    controller.setFocusedWindow(window.id);
+  }
+
+  void _setHidden(RunningWindow window, bool hidden) {
+    final hwnd = _hwnds[window.id];
+    if (hwnd != null) {
+      // While a shell overlay is open everything stays hidden regardless.
+      Win32WindowService.setChildVisible(hwnd, !hidden && !_overlaysOpen);
+      if (hidden) {
+        Win32WindowService.removeFocusTarget(hwnd);
+      } else {
+        final bounds = _bounds[window.id];
+        final host = Win32WindowService.findHostWindow();
+        if (bounds != null && host != null) {
+          final physical = _toPhysical(bounds, context);
+          _updateFocusTarget(window.id, hwnd, physical, host);
+          Win32WindowService.bringChildToFront(hwnd);
+        }
+      }
+    }
+    setState(() => _hidden[window.id] = hidden);
+  }
+
+  void _toggleMaximize(RunningWindow window, Size canvas) {
+    final current = _bounds[window.id] ?? _defaultBounds(window, canvas: canvas);
+    final next = current.maximized
+        ? (current.restore ?? const WindowBounds(x: 80, y: 80, width: 760, height: 500, maximized: false)).copyWith(maximized: false)
+        : WindowBounds(x: 0, y: 0, width: canvas.width, height: math.max(300.0, canvas.height - 80), maximized: true, restore: current);
+    _setBounds(window, next);
+    _moveNative(window, next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final windows = controller.openWindows;
+    final layerChanged = _syncLayerState(windows);
+    if (!_postFrameSyncScheduled && (layerChanged || windows.isNotEmpty)) {
+      _postFrameSyncScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _postFrameSyncScheduled = false;
+        if (!mounted) return;
+        if (layerChanged) {
+          setState(() {});
+        }
+        _syncNativeBounds(controller.openWindows);
+      });
+    }
+
+    final ordered = [...windows]..sort((a, b) => _zOrder.indexOf(a.id).compareTo(_zOrder.indexOf(b.id)));
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final canvas = constraints.biggest;
+        _canvasSize = canvas;
+        final holes = <Rect>[];
+        for (final window in ordered) {
+          if (_hidden[window.id] == true) continue;
+          final bounds = _bounds[window.id] ?? _defaultBounds(window, canvas: canvas);
+          holes.add(Rect.fromLTWH(bounds.x, bounds.y, bounds.width, bounds.height));
+        }
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            if (widget.underlay != null)
+              ClipPath(
+                clipper: _WindowHoleClipper(holes),
+                child: widget.underlay,
+              ),
+            for (final window in ordered)
+              _EmbeddedWindowCard(
+                key: ValueKey(window.id),
+                window: window,
+                bounds: _bounds[window.id] ?? _defaultBounds(window, canvas: canvas),
+                canvas: canvas,
+                hidden: _hidden[window.id] ?? false,
+                embedded: _embedded[window.id] ?? false,
+                embedFailed: _embedFailed.contains(window.id),
+                onBoundsChanged: (bounds) => _setBounds(window, bounds),
+                onNativeMove: (bounds) => _moveNative(window, bounds, interactive: true),
+                onFocus: () => _bringToFront(window),
+                onMinimize: () => _setHidden(window, true),
+                onRestore: () => _setHidden(window, false),
+                onToggleMaximize: () => _toggleMaximize(window, canvas),
+                onClose: () {
+                  // Default: close returns the app to the phone. Shift+click
+                  // (or a per-app preference) quits it outright.
+                  final package = window.package;
+                  if (package != null &&
+                      (HardwareKeyboard.instance.isShiftPressed || controller.shouldQuitOnClose(package))) {
+                    controller.quitApp(package);
+                  } else {
+                    controller.closeWindow(window.id);
+                  }
+                },
+                onSendToPhone: () => controller.sendToPhone(window),
+                onPhoneBadge: controller.isAppOnPhone(window.package),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  void _syncNativeBounds(List<RunningWindow> windows) {
+    for (final window in windows) {
+      final bounds = _bounds[window.id];
+      if (bounds != null) _moveNative(window, bounds);
+    }
+  }
+}
+
+class _EmbeddedWindowCard extends StatefulWidget {
+  const _EmbeddedWindowCard({
+    super.key,
+    required this.window,
+    required this.bounds,
+    required this.canvas,
+    required this.hidden,
+    required this.embedded,
+    required this.embedFailed,
+    required this.onBoundsChanged,
+    required this.onNativeMove,
+    required this.onFocus,
+    required this.onMinimize,
+    required this.onRestore,
+    required this.onToggleMaximize,
+    required this.onClose,
+    required this.onSendToPhone,
+    required this.onPhoneBadge,
+  });
+
+  final RunningWindow window;
+  final WindowBounds bounds;
+  final Size canvas;
+  final bool hidden;
+  final bool embedded;
+  final bool embedFailed;
+  final ValueChanged<WindowBounds> onBoundsChanged;
+  final ValueChanged<WindowBounds> onNativeMove;
+  final VoidCallback onFocus;
+  final VoidCallback onMinimize;
+  final VoidCallback onRestore;
+  final VoidCallback onToggleMaximize;
+  final VoidCallback onClose;
+  final VoidCallback onSendToPhone;
+  final bool onPhoneBadge;
+
+  @override
+  State<_EmbeddedWindowCard> createState() => _EmbeddedWindowCardState();
+}
+
+class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
+  static const _titleHeight = 38.0;
+  late WindowBounds _bounds;
+  Offset? _dragOrigin;
+  WindowBounds? _dragBounds;
+  Offset? _resizeOrigin;
+  WindowBounds? _resizeBounds;
+
+  @override
+  void initState() {
+    super.initState();
+    _bounds = widget.bounds;
+  }
+
+  @override
+  void didUpdateWidget(covariant _EmbeddedWindowCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.bounds != widget.bounds) _bounds = widget.bounds;
+  }
+
+  void _replaceBounds(WindowBounds bounds) {
+    setState(() => _bounds = bounds);
+    widget.onNativeMove(bounds);
+  }
+
+  void _commitBounds(WindowBounds bounds) {
+    widget.onBoundsChanged(bounds);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.hidden) {
+      return Positioned(
+        left: 12,
+        bottom: 12,
+        child: _HiddenWindowButton(label: friendlyLabel(widget.window.package ?? 'Android app'), onRestore: widget.onRestore),
+      );
+    }
+
+    final maxX = math.max(0.0, widget.canvas.width - 120);
+    final maxY = math.max(0.0, widget.canvas.height - _titleHeight - 32);
+    final left = _bounds.x.clamp(0.0, maxX).toDouble();
+    final top = _bounds.y.clamp(0.0, maxY).toDouble();
+
+    return Positioned(
+      left: left,
+      top: top,
+      width: _bounds.width,
+      height: _bounds.height,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          GestureDetector(
+        onTapDown: (_) => widget.onFocus(),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _TitleBar(
+              window: widget.window,
+              maximized: _bounds.maximized,
+              onDragStart: (position) {
+                _dragOrigin = position;
+                _dragBounds = _bounds;
+              },
+              onDragUpdate: (position) {
+                final origin = _dragOrigin;
+                final start = _dragBounds;
+                if (origin == null || start == null || _bounds.maximized) return;
+                final delta = position - origin;
+                _replaceBounds(start.copyWith(x: start.x + delta.dx, y: start.y + delta.dy));
+              },
+              onDragEnd: () {
+                _commitBounds(_bounds);
+                _dragOrigin = null;
+                _dragBounds = null;
+              },
+              onMinimize: widget.onMinimize,
+              onToggleMaximize: widget.onToggleMaximize,
+              onClose: widget.onClose,
+              onSendToPhone: widget.window.package == null ? null : widget.onSendToPhone,
+              onPhoneBadge: widget.onPhoneBadge,
+            ),
+            Expanded(
+              child: IgnorePointer(
+                ignoring: widget.embedded,
+                child: Container(
+                decoration: BoxDecoration(
+                  color: widget.embedded ? const Color(0x0002070D) : const Color(0xFF02070D),
+                  border: Border.all(color: const Color(0xFF263A4D)),
+                  borderRadius: const BorderRadius.only(bottomLeft: Radius.circular(10), bottomRight: Radius.circular(10)),
+                ),
+                child: widget.embedded
+                    ? const SizedBox.expand()
+                    : Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              widget.embedFailed ? Icons.open_in_new_rounded : Icons.hourglass_top_rounded,
+                              color: widget.embedFailed ? const Color(0xFFFFC766) : const Color(0xFF7CC4FF),
+                              size: 28,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              widget.embedFailed
+                                  ? 'Running externally (embed unavailable)'
+                                  : 'Starting Android app…',
+                              style: const TextStyle(color: Colors.white54),
+                              textAlign: TextAlign.center,
+                            ),
+                            if (!widget.embedFailed) ...[
+                              const SizedBox(height: 12),
+                              const SizedBox(width: 30, height: 30, child: CircularProgressIndicator(strokeWidth: 2.5, color: Color(0xFF7CC4FF))),
+                            ],
+                          ],
+                        ),
+                      ),
+                ),
+              ),
+            ),
+          ],
+          ),
+          ),
+          if (!_bounds.maximized)
+            Positioned(
+              right: 0,
+              bottom: 0,
+              width: 30,
+              height: 30,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onPanStart: (details) {
+                  _resizeOrigin = details.globalPosition;
+                  _resizeBounds = _bounds;
+                },
+                onPanUpdate: (details) {
+                  final origin = _resizeOrigin;
+                  final start = _resizeBounds;
+                  if (origin == null || start == null) return;
+                  final delta = details.globalPosition - origin;
+                  _replaceBounds(start.copyWith(
+                    width: (start.width + delta.dx).clamp(480.0, widget.canvas.width).toDouble(),
+                    height: (start.height + delta.dy).clamp(300.0, widget.canvas.height).toDouble(),
+                  ));
+                },
+                onPanEnd: (_) {
+                  _commitBounds(_bounds);
+                  _resizeOrigin = null;
+                  _resizeBounds = null;
+                },
+                child: const Align(
+                  alignment: Alignment.bottomRight,
+                  child: Padding(
+                    padding: EdgeInsets.all(5),
+                    child: Icon(Icons.south_east_rounded, size: 17, color: Colors.white54),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TitleBar extends StatelessWidget {
+  const _TitleBar({
+    required this.window,
+    required this.maximized,
+    required this.onDragStart,
+    required this.onDragUpdate,
+    required this.onDragEnd,
+    required this.onMinimize,
+    required this.onToggleMaximize,
+    required this.onClose,
+    this.onSendToPhone,
+    this.onPhoneBadge = false,
+  });
+
+  final RunningWindow window;
+  final bool maximized;
+  final ValueChanged<Offset> onDragStart;
+  final ValueChanged<Offset> onDragUpdate;
+  final VoidCallback onDragEnd;
+  final VoidCallback onMinimize;
+  final VoidCallback onToggleMaximize;
+  final VoidCallback onClose;
+
+  /// Moves the app's task back to the phone and closes this window.
+  final VoidCallback? onSendToPhone;
+
+  /// True when the same app is also showing on the phone's own screen.
+  final bool onPhoneBadge;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onPanStart: (details) => onDragStart(details.globalPosition),
+      onPanUpdate: (details) => onDragUpdate(details.globalPosition),
+      onPanEnd: (_) => onDragEnd(),
+      onDoubleTap: onToggleMaximize,
+      child: Container(
+        height: 38,
+        padding: const EdgeInsets.only(left: 12, right: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xF0141F2B),
+          borderRadius: const BorderRadius.only(topLeft: Radius.circular(10), topRight: Radius.circular(10)),
+          border: const Border(bottom: BorderSide(color: Color(0xFF263A4D))),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.android_rounded, size: 18, color: Color(0xFF7CC4FF)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                friendlyLabel(window.package ?? 'Android app'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+            ),
+            if (onPhoneBadge)
+              const Tooltip(
+                message: 'Also running on your phone',
+                child: Padding(
+                  padding: EdgeInsets.only(right: 6),
+                  child: Icon(Icons.smartphone_rounded, size: 15, color: Colors.white54),
+                ),
+              ),
+            if (onSendToPhone != null)
+              _TitleButton(icon: Icons.phone_iphone_rounded, tooltip: 'Move to phone (closes this window)', onPressed: onSendToPhone!),
+            _TitleButton(icon: Icons.remove_rounded, tooltip: 'Minimize', onPressed: onMinimize),
+            _TitleButton(icon: maximized ? Icons.filter_none_rounded : Icons.crop_square_rounded, tooltip: maximized ? 'Restore' : 'Maximize', onPressed: onToggleMaximize),
+            _TitleButton(
+              icon: Icons.close_rounded,
+              tooltip: 'Close (returns the app to the phone) — Shift+click to quit the app',
+              danger: true,
+              onPressed: onClose,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TitleButton extends StatelessWidget {
+  const _TitleButton({required this.icon, required this.tooltip, required this.onPressed, this.danger = false});
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+  final bool danger;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      iconSize: 17,
+      visualDensity: VisualDensity.compact,
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        foregroundColor: danger ? const Color(0xFFFFB4B4) : Colors.white70,
+        hoverColor: danger ? const Color(0x66FF6B6B) : Colors.white10,
+      ),
+      icon: Icon(icon),
+    );
+  }
+}
+
+class _HiddenWindowButton extends StatelessWidget {
+  const _HiddenWindowButton({required this.label, required this.onRestore});
+
+  final String label;
+  final VoidCallback onRestore;
+
+  @override
+  Widget build(BuildContext context) {
+    return FilledButton.icon(
+      onPressed: onRestore,
+      icon: const Icon(Icons.android_rounded, size: 18),
+      label: Text('Restore $label'),
+      style: FilledButton.styleFrom(backgroundColor: const Color(0xCC14202B)),
+    );
+  }
+}
+
+class WindowBounds {
+  const WindowBounds({required this.x, required this.y, required this.width, required this.height, required this.maximized, this.restore});
+
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+  final bool maximized;
+  final WindowBounds? restore;
+
+  factory WindowBounds.fromJson(Map<String, dynamic> json) {
+    return WindowBounds(
+      x: (json['x'] as num?)?.toDouble() ?? 80,
+      y: (json['y'] as num?)?.toDouble() ?? 80,
+      width: (json['width'] as num?)?.toDouble() ?? 760,
+      height: (json['height'] as num?)?.toDouble() ?? 500,
+      maximized: json['maximized'] as bool? ?? false,
+      restore: json['restore'] is Map<String, dynamic> ? WindowBounds.fromJson(json['restore'] as Map<String, dynamic>) : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'x': x,
+        'y': y,
+        'width': width,
+        'height': height,
+        'maximized': maximized,
+        if (restore != null) 'restore': restore!.toJson(),
+      };
+
+  WindowBounds copyWith({double? x, double? y, double? width, double? height, bool? maximized, WindowBounds? restore}) {
+    return WindowBounds(
+      x: x ?? this.x,
+      y: y ?? this.y,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      maximized: maximized ?? this.maximized,
+      restore: restore ?? this.restore,
+    );
+  }
+}
+
+class _PhysicalRect {
+  const _PhysicalRect({required this.x, required this.y, required this.width, required this.height});
+
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+
+  @override
+  bool operator ==(Object other) {
+    return other is _PhysicalRect && other.x == x && other.y == y && other.width == width && other.height == height;
+  }
+
+  @override
+  int get hashCode => Object.hash(x, y, width, height);
+}
+
+class _WindowHoleClipper extends CustomClipper<Path> {
+  const _WindowHoleClipper(this.holes);
+
+  final List<Rect> holes;
+
+  @override
+  Path getClip(Size size) {
+    final path = Path()..addRect(Offset.zero & size);
+    for (final hole in holes) {
+      path.addRect(hole);
+    }
+    return path..fillType = PathFillType.evenOdd;
+  }
+
+  @override
+  bool shouldReclip(covariant _WindowHoleClipper oldClipper) {
+    if (oldClipper.holes.length != holes.length) return true;
+    for (var i = 0; i < holes.length; i++) {
+      if (oldClipper.holes[i] != holes[i]) return true;
+    }
+    return false;
+  }
+}

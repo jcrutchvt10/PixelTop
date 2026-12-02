@@ -1,0 +1,29 @@
+﻿Android Desktop (open rebuild)
+==========================
+
+This product includes software developed by the following projects:
+
+- scrcpy (https://github.com/Genymobile/scrcpy) â€” Copyright (C) 2017-2025
+  Genymobile and scrcpy contributors. Licensed under the Apache License,
+  Version 2.0. See scrcpy/LICENSE.
+
+- Android Debug Bridge (adb) â€” part of Android Open Source Project.
+  Licensed under the Apache License, Version 2.0.
+
+- Flutter â€” https://flutter.dev â€” BSD-style license. See
+  host/LICENSE-flutter (third-party licenses are produced by
+  `flutter build windows --no-analytics` / `flutter doctor -v`, and are also
+  available via `flutter pub deps --licenses`).
+
+- OkHttp (companion module) â€” https://square.github.io/okhttp/
+  Licensed under the Apache License, Version 2.0.
+
+- FFmpeg â€” dynamically linked by scrcpy builds distributed for Windows.
+  See https://ffmpeg.org/legal.html. The Windows build in dist/scrcpy-win64
+  uses FFmpeg 9.0.2 built with GPL disabled (LGPL components only).
+
+- SDL3 â€” https://www.libsdl.org â€” zlib license.
+
+The name "Android Desktop" in this repository refers to this independent open
+implementation. It is not the same as, and claims no affiliation with, any
+other product of a similar name.

@@ -1,0 +1,51 @@
+# --- scrcpy fork -------------------------------------------------------
+# scrcpy/ is a nested git repository (upstream Genymobile/scrcpy + 9 local
+# commits). It is tracked by its own history, not by this repository.
+# The local commits are exported as a patch series under patches/scrcpy-fork/
+# so this repository alone can rebuild the fork from a clean upstream clone.
+# See docs/VENDORED-SCRCPY.md.
+/scrcpy/
+
+# --- build output ------------------------------------------------------
+build/
+**/build/
+.dart_tool/
+**/.dart_tool/
+.gradle/
+**/.gradle/
+.kotlin/
+**/.kotlin/
+**/ephemeral/
+*.iml
+.idea/
+**/.idea/
+*.log
+
+# --- shipped / generated bundles ---------------------------------------
+# dist/ holds multi-hundred-MB prebuilt engines and packaged releases.
+/dist/
+/logs/
+/.zwork/
+
+# --- local secrets and machine paths -----------------------------------
+companion/signing.properties
+companion/local.properties
+*.jks
+*.keystore
+!patches/**/*.keystore
+
+# --- host build detritus ----------------------------------------------
+host/.flutter_tool_state
+host/windows/flutter/ephemeral/
+host/windows/runner/Release/
+host/windows/runner/Debug/
+host/windows/runner/Profile/
+
+# --- ad-hoc screenshots and captures at the repository root -----------
+/*.png
+/*.jpg
+
+# --- OS noise ----------------------------------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store

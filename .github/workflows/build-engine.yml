@@ -1,0 +1,56 @@
+name: build-engine
+
+# Cross-builds the scrcpy fork's Windows client (and server) so fork patches
+# under scrcpy/app/src and scrcpy/server always ship. The client needs the
+# mingw toolchain, i.e. Linux — it cannot be built on Windows.
+#
+# Output: artifact "scrcpy-engine-win64" containing the contents of
+# release/work/build-win64/dist plus scrcpy-server. Drop them over
+# dist/scrcpy-win64/.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "scrcpy/app/**"
+      - "scrcpy/server/**"
+      - "scrcpy/meson.build"
+      - ".github/workflows/build-engine.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 mingw-w64-tools libz-mingw-w64-dev nasm make cmake curl unzip
+          sudo apt-get install -y openjdk-21-jdk-headless
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build Windows client (x86_64)
+        working-directory: scrcpy
+        run: ./release/build_windows.sh 64
+
+      - name: Build server
+        working-directory: scrcpy
+        run: ./gradlew :server:assembleRelease --no-daemon
+
+      - name: Assemble artifact
+        run: |
+          mkdir -p out
+          cp -r scrcpy/release/work/build-win64/dist/. out/
+          cp scrcpy/server/build/outputs/apk/release/server-release-unsigned.apk out/scrcpy-server
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scrcpy-engine-win64
+          path: out/
+          if-no-files-found: error

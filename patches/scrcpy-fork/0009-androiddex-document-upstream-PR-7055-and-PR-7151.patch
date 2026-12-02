@@ -1,0 +1,48 @@
+From 006489bbce491f7b6728864903671b68200eb5a8 Mon Sep 17 00:00:00 2001
+From: AndroidDexOpen <androiddexopen@localhost>
+Date: Fri, 27 Nov 2026 22:45:18 -0500
+Subject: [PATCH 9/9] androiddex: document upstream PR #7055 and PR #7151
+
+---
+ ANDROIDDEX-FORK.md | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
+index ba04d5c..63835bf 100644
+--- a/ANDROIDDEX-FORK.md
++++ b/ANDROIDDEX-FORK.md
+@@ -42,6 +42,16 @@ when the upstream protocol is not enough.
+    machine-readable log line `ANRDDX display=<id> size=<w>x<h> dpi=<d>` next
+    to the human-readable `New display: ...` line, for embedders that must not
+    parse human logs.
++7. `server/.../AndroidVersions.java` + `video/NewDisplayCapture.java`
++   (upstream PR #7055) — on Android 17+ (API 37) when virtual-display system
++   decorations are enabled, request `VIRTUAL_DISPLAY_FLAG_ALLOWS_CONTENT_MODE_SWITCH`
++   instead of `OWN_CONTENT_ONLY | SHOULD_SHOW_SYSTEM_DECORATIONS` so desktop
++   launchers can open apps. `--no-vd-system-decorations` (AndroidDexOpen's
++   per-app default) is unaffected and retains `OWN_CONTENT_ONLY`.
++8. `app/src/pending_key.{c,h}` + `input_manager.{c,h}` + `app/tests/test_pending_key.c`
++   (upstream PR #7151) — track key-down chord/action state by physical scancode
++   so releasing a shortcut modifier before the key still delivers `ACTION_UP`
++   and prevents latched keys or swallowed releases.
+ 
+ The `&` prefix and the `ANRDDX` line are additive: a client that never sends
+ them behaves exactly like upstream. Wire format is unchanged; the server
+@@ -49,11 +59,12 @@ remains protocol-compatible with upstream v5.0.1 clients.
+ 
+ ## Client rebuild required
+ 
+-Patch 4 (`app/src/screen.c`) and the upstream `dev` client fixes (D3D11VA
+-shutdown/interop, HiDPI physical pixels, IME/input) require the Windows client
+-to be **rebuilt** via Linux mingw cross-build (`./release/build_windows.sh 64`
+-or `.github/workflows/build-engine.yml`). The dist copy of `scrcpy.exe` must be
+-refreshed after pulling changes to `app/src/`. Server-side patches (5, 6) and
++Patch 4 (`app/src/screen.c`), Patch 8 (`pending_key` / `input_manager.c`), and
++the upstream `dev` client fixes (D3D11VA shutdown/interop, HiDPI physical
++pixels, IME/input) require the Windows client to be **rebuilt** via Linux mingw
++cross-build (`./release/build_windows.sh 64` or
++`.github/workflows/build-engine.yml`). The dist copy of `scrcpy.exe` must be
++refreshed after pulling changes to `app/src/`. Server-side patches (5, 6, 7) and
+ server-side `dev` fixes only require rebuilding `scrcpy-server` (JDK + Android
+ SDK, any OS).
+ 

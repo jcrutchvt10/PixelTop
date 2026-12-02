@@ -1,0 +1,75 @@
+From ca3044961edc60c1d6be7bce2a7c9cd2bbe6e69e Mon Sep 17 00:00:00 2001
+From: AndroidDexOpen <androiddexopen@localhost>
+Date: Fri, 27 Nov 2026 22:35:28 -0500
+Subject: [PATCH 5/9] androiddex: document rebase onto upstream dev (d838d9d0)
+
+---
+ ANDROIDDEX-FORK.md | 32 ++++++++++++++++++++++----------
+ 1 file changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
+index 3769c48..ba04d5c 100644
+--- a/ANDROIDDEX-FORK.md
++++ b/ANDROIDDEX-FORK.md
+@@ -1,10 +1,18 @@
+ # Android Dex — scrcpy fork
+ 
+ This is a fork of [genymobile/scrcpy](https://github.com/genymobile/scrcpy)
+-(v5.0.1) used as the screen/control engine for Android Dex. scrcpy is
++rebased onto upstream `dev` (`d838d9d0`, post-v5.0.1, wire/protocol-compatible
++with v5.0.1) used as the screen/control engine for Android Dex. scrcpy is
+ distributed under the Apache License 2.0 (see `LICENSE`); upstream copyright
+ notices are retained.
+ 
++Included from upstream `dev` (`v5.0.1..d838d9d0`): D3D11VA frame/renderer
++shutdown crash fix and per-session HW/SW interop fallback, HiDPI physical-pixel
++window and `--flex-display` sizing, `NewDisplayCapture` flex-display init-race
++guards and `MediaCodec` init-failure leak fix, 10 s socket `SO_SNDTIMEO`
++half-open stall protection and clean-exit `CleanUp` flush, `AudioPolicy`
++unregister-on-stop leak fix, tunnel backlog=3, and keyboard/IME/shortcut fixes.
++
+ ## Why a fork
+ 
+ Android Dex launches one scrcpy process per virtual display (one per Android
+@@ -12,17 +20,18 @@ window). We maintain a fork so our Windows build can be rebuilt
+ deterministically with our branding and so server-side patches can land here
+ when the upstream protocol is not enough.
+ 
+-## Patches vs upstream v5.0.1
++## Patches vs upstream `dev` (`d838d9d0`)
+ 
+ 1. `app/src/main.c` — terminal title set to `Android Dex`.
+ 2. `app/src/sdl_hints.c` — `SDL_HINT_APP_NAME` set to `Android Dex`.
+ 3. `app/scrcpy-windows.rc` — Windows version resource strings rebranded.
+ 4. `app/src/screen.c` — with `--flex-display`, do not snap the SDL window
+    back to the video frame size; request the virtual display to follow the
+-   current window so an embedder can drive width/height. The request is
+-   skipped when the frame-size change is the echo of our own resize request
+-   or the display already matches the window (prevents a resize/reconfigure
+-   loop under an embedder that resizes every frame).
++   current window using physical pixel window size (`sc_screen_get_window_size`)
++   so an embedder can drive width/height on standard and HiDPI screens. The
++   request is skipped when the frame-size change is the echo of our own resize
++   request or the display already matches the window (prevents a
++   resize/reconfigure loop under an embedder that resizes every frame).
+ 5. `server/.../control/Controller.java` + `device/Device.java` — new
+    `--start-app` prefix `&` (after the optional `+`): start the app with
+    `FLAG_ACTIVITY_MULTIPLE_TASK | FLAG_ACTIVITY_NEW_DOCUMENT` so a desktop
+@@ -40,10 +49,13 @@ remains protocol-compatible with upstream v5.0.1 clients.
+ 
+ ## Client rebuild required
+ 
+-Patches 4 (screen.c) needs the Windows client to be **rebuilt** from this
+-source: cross-compile from Linux as below. The dist copy of `scrcpy.exe`
+-must be refreshed after pulling changes to `app/src/`. Server-side patches
+-(5, 6) only require rebuilding `scrcpy-server` (JDK + Android SDK, any OS).
++Patch 4 (`app/src/screen.c`) and the upstream `dev` client fixes (D3D11VA
++shutdown/interop, HiDPI physical pixels, IME/input) require the Windows client
++to be **rebuilt** via Linux mingw cross-build (`./release/build_windows.sh 64`
++or `.github/workflows/build-engine.yml`). The dist copy of `scrcpy.exe` must be
++refreshed after pulling changes to `app/src/`. Server-side patches (5, 6) and
++server-side `dev` fixes only require rebuilding `scrcpy-server` (JDK + Android
++SDK, any OS).
+ 
+ ## How to rebuild
+ 

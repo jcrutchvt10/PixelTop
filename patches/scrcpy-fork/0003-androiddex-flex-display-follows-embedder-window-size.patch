@@ -1,0 +1,62 @@
+From d91f7117cf8d0c0445eebe808ebb1b15912a62b4 Mon Sep 17 00:00:00 2001
+From: AndroidDexOpen <androiddexopen@localhost>
+Date: Fri, 27 Nov 2026 13:19:13 -0500
+Subject: [PATCH 3/9] androiddex: flex-display follows embedder window size
+
+---
+ ANDROIDDEX-FORK.md |  3 +++
+ app/src/screen.c   | 26 ++++++++++++++++++--------
+ 2 files changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
+index 01ef820..fe43bdb 100644
+--- a/ANDROIDDEX-FORK.md
++++ b/ANDROIDDEX-FORK.md
+@@ -17,6 +17,9 @@ when the upstream protocol is not enough.
+ 1. `app/src/main.c` — terminal title set to `Android Dex`.
+ 2. `app/src/sdl_hints.c` — `SDL_HINT_APP_NAME` set to `Android Dex`.
+ 3. `app/scrcpy-windows.rc` — Windows version resource strings rebranded.
++4. `app/src/screen.c` — with `--flex-display`, do not snap the SDL window
++   back to the video frame size; request the virtual display to follow the
++   current window so an embedder can drive width/height.
+ 
+ No protocol, wire-format, or option changes yet. The server APK under
+ `release/` is expected to be wire-compatible with upstream v5.0.1 clients; do
+diff --git a/app/src/screen.c b/app/src/screen.c
+index e2fa9d2..3709291 100644
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -910,15 +910,25 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
+                    struct sc_size new_content_size) {
+     assert(screen->video);
+ 
+-    struct sc_size target_size = new_content_size;
+-    if (!screen->flex_display) {
+-        struct sc_size window_size = sc_screen_get_window_size(screen);
+-        // Scale proportionally
+-        target_size.width = (uint32_t) window_size.width * target_size.width
+-                          / old_content_size.width;
+-        target_size.height = (uint32_t) window_size.height * target_size.height
+-                           / old_content_size.height;
++    if (screen->flex_display) {
++        // The window size is authoritative (especially when an embedder
++        // resizes the HWND). Do not snap the window back to the frame size;
++        // ask the virtual display to follow the window instead.
++        struct sc_size size = sc_screen_get_window_size(screen);
++        if (size.width && size.height) {
++            sc_screen_request_resize_display(screen, size.width, size.height);
++        }
++        return;
+     }
++
++    struct sc_size window_size = sc_screen_get_window_size(screen);
++    // Scale proportionally
++    struct sc_size target_size = {
++        .width = (uint32_t) window_size.width * new_content_size.width
++               / old_content_size.width,
++        .height = (uint32_t) window_size.height * new_content_size.height
++                / old_content_size.height,
++    };
+     target_size = sc_screen_get_optimal_size(screen, target_size,
+                                              new_content_size, true);
+     assert(is_windowed(screen));

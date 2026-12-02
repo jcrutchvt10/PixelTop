@@ -1,0 +1,6 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Android Desktop Companion</string>
+    <string name="channel_status">Android Desktop status</string>
+    <string name="notification_text">Companion bridge active â€” forwards notifications, volume and media to the host.</string>
+</resources>

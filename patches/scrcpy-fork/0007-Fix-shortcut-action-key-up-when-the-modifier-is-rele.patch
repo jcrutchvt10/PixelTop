@@ -1,0 +1,526 @@
+From 9de483cda09886e3e0bc174a9a91e15229a34378 Mon Sep 17 00:00:00 2001
+From: MohamadSabree8 <mohamadsabree8@gmail.com>
+Date: Mon, 2 Nov 2026 13:43:09 +0200
+Subject: [PATCH 7/9] Fix shortcut action key-up when the modifier is released
+ first
+
+A shortcut action is injected on key-down and closed on key-up. If the
+shortcut modifier is released before the key, the key-up carries a modifier
+state without the shortcut mod, so is_shortcut is false: the action is never
+closed, and the key-up is forwarded to the device as an ordinary key.
+
+On the Samsung Galaxy A16 (SM-A165F) and on an AOSP emulator, the shortcut
+only opens recents when its UP arrives. Without the UP the action is never
+performed, and the device is left with an APP_SWITCH that is never released.
+
+Remember the action injected on key-down in a small pending-key table, keyed
+by scancode, and send its ACTION_UP on the matching key-up, before the
+!shift / !paused checks are re-evaluated. Scancode rather than keycode, so a
+keyboard layout change between key-down and key-up cannot unpair them.
+
+Measured with MOD+s:
+
+  Alt down, s down, s up, Alt up      3/3 open recents (unchanged)
+  Alt down, s down, Alt up, s up      0/3 and 0/4 before, 3/3 and 4/4 after
+
+This does not fix the mirror order (s down, Alt down, s up, Alt up), where the
+key-down is forwarded to the device and the key-up is not; that is a separate
+change.
+---
+ app/meson.build              |   5 ++
+ app/src/input_manager.c      |  80 +++++++++++++----------
+ app/src/input_manager.h      |   3 +
+ app/src/pending_key.c        |  74 +++++++++++++++++++++
+ app/src/pending_key.h        |  57 ++++++++++++++++
+ app/tests/test_pending_key.c | 122 +++++++++++++++++++++++++++++++++++
+ 6 files changed, 308 insertions(+), 33 deletions(-)
+ create mode 100644 app/src/pending_key.c
+ create mode 100644 app/src/pending_key.h
+ create mode 100644 app/tests/test_pending_key.c
+
+diff --git a/app/meson.build b/app/meson.build
+index ecb1f0b..77abe9a 100644
+--- a/app/meson.build
++++ b/app/meson.build
+@@ -28,6 +28,7 @@ src = [
+     'src/mouse_sdk.c',
+     'src/opengl.c',
+     'src/options.c',
++    'src/pending_key.c',
+     'src/packet_merger.c',
+     'src/receiver.c',
+     'src/recorder.c',
+@@ -310,6 +311,10 @@ if get_option('buildtype') == 'debug'
+             'tests/test_device_msg_deserialize.c',
+             'src/device_msg.c',
+         ]],
++        ['test_pending_key', [
++            'tests/test_pending_key.c',
++            'src/pending_key.c',
++        ]],
+         ['test_orientation', [
+             'tests/test_orientation.c',
+             'src/options.c',
+diff --git a/app/src/input_manager.c b/app/src/input_manager.c
+index fa5e715..8737691 100644
+--- a/app/src/input_manager.c
++++ b/app/src/input_manager.c
+@@ -49,6 +49,8 @@ sc_input_manager_init(struct sc_input_manager *im,
+     im->next_sequence = 1; // 0 is reserved for SC_SEQUENCE_INVALID
+ 
+     im->disconnected = false;
++
++    sc_pending_keys_init(&im->pending);
+ }
+ 
+ static void
+@@ -71,14 +73,23 @@ send_keycode(struct sc_input_manager *im, enum android_keycode keycode,
+     }
+ }
+ 
+-static inline void
+-action_home(struct sc_input_manager *im, enum sc_action action) {
+-    send_keycode(im, AKEYCODE_HOME, action, "HOME");
++// Send the key-down of a shortcut action, and remember it. The matching key-up
++// is sent from the pending key state in sc_input_manager_process_key(), so that
++// it is not lost when the shortcut modifier is released before the key.
++static void
++send_shortcut(struct sc_input_manager *im, enum sc_scancode scancode,
++              enum android_keycode keycode, enum sc_action action,
++              const char *name) {
++    if (action != SC_ACTION_DOWN) {
++        return;
++    }
++    sc_pending_keys_mark_action(&im->pending, scancode, keycode);
++    send_keycode(im, keycode, action, name);
+ }
+ 
+ static inline void
+-action_back(struct sc_input_manager *im, enum sc_action action) {
+-    send_keycode(im, AKEYCODE_BACK, action, "BACK");
++action_home(struct sc_input_manager *im, enum sc_action action) {
++    send_keycode(im, AKEYCODE_HOME, action, "HOME");
+ }
+ 
+ static inline void
+@@ -86,26 +97,6 @@ action_app_switch(struct sc_input_manager *im, enum sc_action action) {
+     send_keycode(im, AKEYCODE_APP_SWITCH, action, "APP_SWITCH");
+ }
+ 
+-static inline void
+-action_power(struct sc_input_manager *im, enum sc_action action) {
+-    send_keycode(im, AKEYCODE_POWER, action, "POWER");
+-}
+-
+-static inline void
+-action_volume_up(struct sc_input_manager *im, enum sc_action action) {
+-    send_keycode(im, AKEYCODE_VOLUME_UP, action, "VOLUME_UP");
+-}
+-
+-static inline void
+-action_volume_down(struct sc_input_manager *im, enum sc_action action) {
+-    send_keycode(im, AKEYCODE_VOLUME_DOWN, action, "VOLUME_DOWN");
+-}
+-
+-static inline void
+-action_menu(struct sc_input_manager *im, enum sc_action action) {
+-    send_keycode(im, AKEYCODE_MENU, action, "MENU");
+-}
+-
+ // turn the screen on if it was off, press BACK otherwise
+ // If the screen is off, it is turned on only on ACTION_DOWN
+ static void
+@@ -423,12 +414,27 @@ sc_input_manager_process_key(struct sc_input_manager *im,
+     bool disconnected = im->disconnected;
+ 
+     SDL_Keycode sdl_keycode = event->key;
++    enum sc_scancode scancode = sc_scancode_from_sdl(event->scancode);
+     uint16_t mod = sc_sdl_mod_normalize(event->mod);
+     bool down = event->type == SDL_EVENT_KEY_DOWN;
+     bool ctrl = mod & SDL_KMOD_CTRL;
+     bool shift = mod & SDL_KMOD_SHIFT;
+     bool repeat = event->repeat;
+ 
++    if (!down) {
++        struct sc_pending_key pending;
++        if (sc_pending_keys_take(&im->pending, scancode, &pending)) {
++            // Close the action whose key-down was sent, even if the shortcut
++            // modifier has been released in between: the checks below would
++            // otherwise re-classify this key-up as an ordinary key and the
++            // action would stay open on the device.
++            if (control && im->kp && !im->camera && !disconnected) {
++                send_keycode(im, pending.action, SC_ACTION_UP, "shortcut");
++            }
++            return;
++        }
++    }
++
+     // Either the modifier includes a shortcut modifier, or the key
+     // press/release is a modifier key.
+     // The second condition is necessary to ignore the release of the modifier
+@@ -558,28 +564,33 @@ sc_input_manager_process_key(struct sc_input_manager *im,
+             switch (sdl_keycode) {
+                 case SDLK_H:
+                     if (im->kp && !shift && !repeat && !paused) {
+-                        action_home(im, action);
++                        send_shortcut(im, scancode, AKEYCODE_HOME, action,
++                                      "HOME");
+                     }
+                     return;
+                 case SDLK_B: // fall-through
+                 case SDLK_BACKSPACE:
+                     if (im->kp && !shift && !repeat && !paused) {
+-                        action_back(im, action);
++                        send_shortcut(im, scancode, AKEYCODE_BACK, action,
++                                      "BACK");
+                     }
+                     return;
+                 case SDLK_S:
+                     if (im->kp && !shift && !repeat && !paused) {
+-                        action_app_switch(im, action);
++                        send_shortcut(im, scancode, AKEYCODE_APP_SWITCH, action,
++                                      "APP_SWITCH");
+                     }
+                     return;
+                 case SDLK_M:
+                     if (im->kp && !shift && !repeat && !paused) {
+-                        action_menu(im, action);
++                        send_shortcut(im, scancode, AKEYCODE_MENU, action,
++                                      "MENU");
+                     }
+                     return;
+                 case SDLK_P:
+                     if (im->kp && !shift && !repeat && !paused) {
+-                        action_power(im, action);
++                        send_shortcut(im, scancode, AKEYCODE_POWER, action,
++                                      "POWER");
+                     }
+                     return;
+                 case SDLK_O:
+@@ -591,13 +602,15 @@ sc_input_manager_process_key(struct sc_input_manager *im,
+                 case SDLK_DOWN:
+                     if (im->kp && !shift && !paused) {
+                         // forward repeated events
+-                        action_volume_down(im, action);
++                        send_shortcut(im, scancode, AKEYCODE_VOLUME_DOWN,
++                                      action, "VOLUME_DOWN");
+                     }
+                     return;
+                 case SDLK_UP:
+                     if (im->kp && !shift && !paused) {
+                         // forward repeated events
+-                        action_volume_up(im, action);
++                        send_shortcut(im, scancode, AKEYCODE_VOLUME_UP,
++                                      action, "VOLUME_UP");
+                     }
+                     return;
+                 case SDLK_C:
+@@ -711,7 +724,6 @@ sc_input_manager_process_key(struct sc_input_manager *im,
+     enum sc_keycode keycode = sc_keycode_from_sdl(sdl_keycode);
+     // Accept SC_KEYCODE_UNKNOWN, as long as the physical scancode is known
+ 
+-    enum sc_scancode scancode = sc_scancode_from_sdl(event->scancode);
+     if (scancode == SC_SCANCODE_UNKNOWN) {
+         return;
+     }
+@@ -1156,6 +1168,8 @@ static void
+ sc_input_manager_on_device_disconnected(struct sc_input_manager *im) {
+     im->disconnected = true;
+ 
++    sc_pending_keys_init(&im->pending);
++
+     struct sc_fps_counter *fps_counter = &im->screen->fps_counter;
+     if (sc_fps_counter_is_started(fps_counter)) {
+         sc_fps_counter_stop(fps_counter);
+diff --git a/app/src/input_manager.h b/app/src/input_manager.h
+index c986cbc..b390b9f 100644
+--- a/app/src/input_manager.h
++++ b/app/src/input_manager.h
+@@ -11,6 +11,7 @@
+ #include "controller.h"
+ #include "file_pusher.h"
+ #include "options.h"
++#include "pending_key.h"
+ #include "trait/gamepad_processor.h"
+ #include "trait/key_processor.h"
+ #include "trait/mouse_processor.h"
+@@ -48,6 +49,8 @@ struct sc_input_manager {
+     uint64_t next_sequence; // used for request acknowledgements
+ 
+     bool disconnected;
++
++    struct sc_pending_keys pending;
+ };
+ 
+ struct sc_input_manager_params {
+diff --git a/app/src/pending_key.c b/app/src/pending_key.c
+new file mode 100644
+index 0000000..e94ce9f
+--- /dev/null
++++ b/app/src/pending_key.c
+@@ -0,0 +1,74 @@
++#include "pending_key.h"
++
++#include <string.h>
++
++static struct sc_pending_key *
++sc_pending_keys_find(struct sc_pending_keys *pks, enum sc_scancode scancode) {
++    // SC_SCANCODE_UNKNOWN marks a free slot, so it must never be looked up:
++    // it would match the first free slot and hand back a stale entry.
++    if (scancode == SC_SCANCODE_UNKNOWN) {
++        return NULL;
++    }
++
++    for (unsigned i = 0; i < SC_PENDING_KEY_COUNT; ++i) {
++        if (pks->keys[i].scancode == scancode) {
++            return &pks->keys[i];
++        }
++    }
++    return NULL;
++}
++
++void
++sc_pending_keys_init(struct sc_pending_keys *pks) {
++    // SC_SCANCODE_UNKNOWN is 0, so this marks every slot as free
++    memset(pks->keys, 0, sizeof(pks->keys));
++}
++
++void
++sc_pending_keys_put(struct sc_pending_keys *pks, enum sc_scancode scancode) {
++    if (scancode == SC_SCANCODE_UNKNOWN) {
++        return;
++    }
++
++    struct sc_pending_key *key = sc_pending_keys_find(pks, scancode);
++    if (!key) {
++        for (unsigned i = 0; i < SC_PENDING_KEY_COUNT; ++i) {
++            if (pks->keys[i].scancode == SC_SCANCODE_UNKNOWN) {
++                key = &pks->keys[i];
++                break;
++            }
++        }
++    }
++    if (!key) {
++        // no free slot (a key-up was lost): handle this key without
++        // remembering it
++        return;
++    }
++
++    key->scancode = scancode;
++    key->action = 0;
++}
++
++bool
++sc_pending_keys_take(struct sc_pending_keys *pks, enum sc_scancode scancode,
++                     struct sc_pending_key *out) {
++    struct sc_pending_key *key = sc_pending_keys_find(pks, scancode);
++    if (!key) {
++        return false;
++    }
++
++    *out = *key;
++    // clear the whole slot, so that no stale field can be handed out later
++    memset(key, 0, sizeof(*key));
++    return true;
++}
++
++void
++sc_pending_keys_mark_action(struct sc_pending_keys *pks,
++                            enum sc_scancode scancode,
++                            enum android_keycode action) {
++    struct sc_pending_key *key = sc_pending_keys_find(pks, scancode);
++    if (key) {
++        key->action = action;
++    }
++}
+diff --git a/app/src/pending_key.h b/app/src/pending_key.h
+new file mode 100644
+index 0000000..36b8321
+--- /dev/null
++++ b/app/src/pending_key.h
+@@ -0,0 +1,57 @@
++#ifndef SC_PENDING_KEY_H
++#define SC_PENDING_KEY_H
++
++#include "common.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "android/keycodes.h"
++#include "input_events.h"
++
++// A key pressed with a shortcut modifier may be released after the modifier
++// itself. Its key-up would then carry a modifier state without the shortcut
++// mod: it would be handled as an ordinary key and forwarded to the device,
++// while the action injected on key-down would stay open. The pending key state
++// remembers what happened on key-down, so that the key-up can be handled the
++// same way.
++//
++// Entries are keyed by scancode (the physical key), not by keycode, so that a
++// keyboard layout change between key-down and key-up cannot unpair them.
++//
++// A slot is reused if the same key is pressed again. A lost key-up (for
++// example on focus loss) leaves a stale entry, which is dropped on disconnect
++// and otherwise overwritten by the next press of that key. When the table is
++// full, the key is handled without being remembered, i.e. as before this
++// mechanism existed: evicting an entry could drop a chord that is still held.
++struct sc_pending_key {
++    enum sc_scancode scancode; // SC_SCANCODE_UNKNOWN if the slot is free
++    enum android_keycode action; // action injected on key-down
++};
++
++#define SC_PENDING_KEY_COUNT 16
++
++struct sc_pending_keys {
++    struct sc_pending_key keys[SC_PENDING_KEY_COUNT];
++};
++
++void
++sc_pending_keys_init(struct sc_pending_keys *pks);
++
++// Remember a key-down. Ignored if the scancode is unknown.
++void
++sc_pending_keys_put(struct sc_pending_keys *pks, enum sc_scancode scancode);
++
++// Retrieve and free the entry for a key-up. Returns false if there is none,
++// including for an unknown scancode.
++bool
++sc_pending_keys_take(struct sc_pending_keys *pks, enum sc_scancode scancode,
++                     struct sc_pending_key *out);
++
++// Record the action injected for a key-down.
++void
++sc_pending_keys_mark_action(struct sc_pending_keys *pks,
++                            enum sc_scancode scancode,
++                            enum android_keycode action);
++
++#endif
+diff --git a/app/tests/test_pending_key.c b/app/tests/test_pending_key.c
+new file mode 100644
+index 0000000..e236917
+--- /dev/null
++++ b/app/tests/test_pending_key.c
+@@ -0,0 +1,122 @@
++#include "common.h"
++
++#include <assert.h>
++
++#include "pending_key.h"
++
++static void test_put_take(void) {
++    struct sc_pending_keys pks;
++    sc_pending_keys_init(&pks);
++
++    struct sc_pending_key key;
++    assert(!sc_pending_keys_take(&pks, SC_SCANCODE_S, &key));
++
++    sc_pending_keys_put(&pks, SC_SCANCODE_S);
++    sc_pending_keys_mark_action(&pks, SC_SCANCODE_S, AKEYCODE_APP_SWITCH);
++
++    assert(sc_pending_keys_take(&pks, SC_SCANCODE_S, &key));
++    assert(key.scancode == SC_SCANCODE_S);
++    assert(key.action == AKEYCODE_APP_SWITCH);
++
++    // the entry is freed by take()
++    assert(!sc_pending_keys_take(&pks, SC_SCANCODE_S, &key));
++}
++
++static void test_take_clears_slot(void) {
++    struct sc_pending_keys pks;
++    sc_pending_keys_init(&pks);
++
++    sc_pending_keys_put(&pks, SC_SCANCODE_S);
++    sc_pending_keys_mark_action(&pks, SC_SCANCODE_S, AKEYCODE_APP_SWITCH);
++
++    struct sc_pending_key key;
++    assert(sc_pending_keys_take(&pks, SC_SCANCODE_S, &key));
++
++    // no field may survive in the freed slot
++    assert(pks.keys[0].scancode == SC_SCANCODE_UNKNOWN);
++    assert(pks.keys[0].action == 0);
++}
++
++// A free slot is marked by SC_SCANCODE_UNKNOWN; looking up that scancode must
++// not match a free slot and hand back a stale action.
++static void test_unknown_scancode(void) {
++    struct sc_pending_keys pks;
++    sc_pending_keys_init(&pks);
++
++    sc_pending_keys_put(&pks, SC_SCANCODE_S);
++    sc_pending_keys_mark_action(&pks, SC_SCANCODE_S, AKEYCODE_APP_SWITCH);
++
++    struct sc_pending_key key;
++    assert(sc_pending_keys_take(&pks, SC_SCANCODE_S, &key));
++
++    // the slot is now free but used to hold APP_SWITCH
++    assert(!sc_pending_keys_take(&pks, SC_SCANCODE_UNKNOWN, &key));
++    assert(!sc_pending_keys_take(&pks, SC_SCANCODE_UNKNOWN, &key));
++
++    // a key-down with an unknown scancode is not remembered at all
++    sc_pending_keys_put(&pks, SC_SCANCODE_UNKNOWN);
++    assert(!sc_pending_keys_take(&pks, SC_SCANCODE_UNKNOWN, &key));
++}
++
++static void test_full_table(void) {
++    struct sc_pending_keys pks;
++    sc_pending_keys_init(&pks);
++
++    // fill every slot with a distinct scancode
++    for (unsigned i = 0; i < SC_PENDING_KEY_COUNT; ++i) {
++        sc_pending_keys_put(&pks, (enum sc_scancode) (i + 1));
++    }
++
++    // an extra key is ignored rather than evicting a held chord
++    sc_pending_keys_put(&pks, (enum sc_scancode) (SC_PENDING_KEY_COUNT + 1));
++    struct sc_pending_key key;
++    assert(!sc_pending_keys_take(&pks,
++                                 (enum sc_scancode) (SC_PENDING_KEY_COUNT + 1),
++                                 &key));
++
++    // every stored entry is still there
++    for (unsigned i = 0; i < SC_PENDING_KEY_COUNT; ++i) {
++        assert(sc_pending_keys_take(&pks, (enum sc_scancode) (i + 1), &key));
++        assert(key.scancode == (enum sc_scancode) (i + 1));
++    }
++}
++
++static void test_put_twice(void) {
++    struct sc_pending_keys pks;
++    sc_pending_keys_init(&pks);
++
++    sc_pending_keys_put(&pks, SC_SCANCODE_S);
++    sc_pending_keys_mark_action(&pks, SC_SCANCODE_S, AKEYCODE_APP_SWITCH);
++
++    // pressing the same key again resets its action, and does not use a second
++    // slot
++    sc_pending_keys_put(&pks, SC_SCANCODE_S);
++
++    struct sc_pending_key key;
++    assert(sc_pending_keys_take(&pks, SC_SCANCODE_S, &key));
++    assert(key.action == 0);
++
++    for (unsigned i = 1; i < SC_PENDING_KEY_COUNT; ++i) {
++        assert(pks.keys[i].scancode == SC_SCANCODE_UNKNOWN);
++    }
++}
++
++static void test_mark_unknown(void) {
++    struct sc_pending_keys pks;
++    sc_pending_keys_init(&pks);
++
++    // marking an unknown key is a no-op, and must not write to a free slot
++    sc_pending_keys_mark_action(&pks, SC_SCANCODE_S, AKEYCODE_APP_SWITCH);
++    assert(pks.keys[0].scancode == SC_SCANCODE_UNKNOWN);
++    assert(pks.keys[0].action == 0);
++}
++
++int main(void) {
++    test_put_take();
++    test_take_clears_slot();
++    test_unknown_scancode();
++    test_full_table();
++    test_put_twice();
++    test_mark_unknown();
++    return 0;
++}
