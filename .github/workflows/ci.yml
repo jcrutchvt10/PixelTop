@@ -1,0 +1,86 @@
+name: ci
+
+# Fast feedback on every change to the two halves of the product:
+#   host/       Flutter desktop shell (Dart)
+#   companion/  Android companion app (Kotlin)
+#   protocol/   wire-protocol fixtures replayed by both test suites
+#
+# No signing, no packaging: this job only proves the tree compiles, analyzes
+# clean and that both sides still agree on the protocol contract. Release
+# artifacts are built locally (see README.md).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: host (Flutter)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Toolchain versions
+        run: |
+          flutter --version
+          dart --version
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test --reporter expanded
+
+  companion:
+    name: companion (Android)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Toolchain versions
+        run: |
+          java -version
+          .\gradlew.bat --version
+
+      - name: Unit tests (includes the protocol contract test)
+        run: .\gradlew.bat :app:testDebugUnitTest --no-daemon --console=plain
+
+      - name: Lint
+        run: .\gradlew.bat :app:lintDebug --no-daemon --console=plain
+
+      - name: Upload reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: companion-reports
+          path: |
+            companion/app/build/reports/**
+            companion/app/build/test-results/**
+          if-no-files-found: ignore
