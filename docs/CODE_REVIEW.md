@@ -27,6 +27,10 @@ You asked two things: (1) does this work, and (2) how do I make it a *first-clas
 
 Everything else below is detail, grouped by severity.
 
+> **Status, v1.1.** All ten are done. Each one carries a `Status` line below
+> with the code that resolves it; the bodies are left as written so the
+> reasoning that led to the fix stays readable.
+
 ---
 
 ## 1. What is already good
@@ -43,9 +47,17 @@ Worth saying plainly, because the rest of the document is a defect list:
 
 ---
 
-## 2. P0 — correctness and lifecycle (fix before daily driving)
+## 2. P0 - correctness and lifecycle (fix before daily driving)
+
+> **Status, v1.1:** P0-1 … P0-8 are all fixed and verified in the shipped code.
 
 ### P0-1. Every window launch force-stops the app
+
+> **Status, v1.1: fixed.** `scrcpy_manager.dart` builds the value from
+> `_startAppValue(package, forceStop:, multiInstance:)`, which emits `+` only
+> when `forceStop` is explicitly requested and `&` for a new window. The
+> default launch path passes neither, so opening a window no longer kills the
+> phone's instance. Force-stop survives as the explicit relaunch action.
 
 `scrcpy_manager.dart:72` builds `'--start-app=+$package'`. In scrcpy, the `+` prefix means *force-stop before start*, and on the server that is literally `am.forceStopPackage(packageName)` before `startActivity` (`scrcpy/server/.../device/Device.java:298-321`).
 
@@ -71,6 +83,12 @@ launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
 
 ### P0-2. Resizing the display on every window move (resize storm)
 
+> **Status, v1.1: fixed.** `embedded_window_layer.dart` calls
+> `moveChild(postSizeEvent: !interactive)` — synthetic `WM_SIZE` is suppressed
+> while the user is dragging, and one real resize is posted when the drag
+> ends. The fork's resize-echo guard (patch 0003/0004) drops the frame-size
+> change that the resize itself produces.
+
 Three things stack here:
 
 1. `win32_window_service.dart:187` — `moveChild()` calls `notifyResize()` on **every** call.
@@ -87,6 +105,13 @@ So a drag that updates bounds at 60 Hz can push dozens of virtual-display resize
 
 ### P0-3. Two owners of display geometry
 
+> **Status, v1.1: fixed.** `--flex-display` is the only writer for flex
+> windows: the host never issues `wm size` for them, and
+> `VirtualDisplayPolicy._lastAppliedDisplaySetup`
+> (`virtual_display_policy.dart:186-195`) caches what was last pushed so an
+> identical request is a no-op instead of a second writer. `resize()` still
+> exists for the fixed mode but no flex-window path calls it.
+
 `syncVirtualDisplayForWindow()` (`dex_controller.dart:200-220`) calls `wm size WxH -d N`, while the engine is also told `--flex-display` and will issue its own resize. Both write display size, both react to each other's change, and `applyVirtualDisplay()` additionally rewrites density and rotation on every call (`virtual_display_policy.dart:96-115`).
 
 **Fix:** choose one policy per window and record it on `RunningWindow`:
@@ -97,6 +122,11 @@ So a drag that updates bounds at 60 Hz can push dozens of virtual-display resize
 Either way, `applyVirtualDisplay` should be **idempotent and cached**: remember the last applied `(displayId, width, height, density)` per window and skip the `adb shell` round-trips when nothing changed. Right now every resize costs 4–5 sequential `adb shell` invocations (each a process spawn on Windows, ~30-80 ms each), which is why resizing feels sluggish even before the capture reconfigures.
 
 ### P0-4. `close()` is `TerminateProcess`
+
+> **Status, v1.1: fixed.** `ScrcpyManager.close()` posts `WM_CLOSE` to the
+> window, waits for the process to exit on its own, and only kills it if it
+> is still alive after the grace period. The server gets its clean-exit flush
+> (the fork's `CleanUp` path) in the normal case.
 
 `scrcpy_manager.dart:148-155` kills the process. On Windows that is `TerminateProcess`: SDL never runs its shutdown path, scrcpy never restores `--stay-awake`, and the server is only reaped because its socket drops. In my checks the device was clean, but that is luck plus the server's `finally`, not design.
 
@@ -117,6 +147,11 @@ void close(String id) async {
 
 ### P0-5. No device-state reconciliation
 
+> **Status, v1.1: fixed.** `AdbClient.startTrackDevices()` streams
+> `adb track-devices`, restarts itself on exit, and a poll remains as a
+> backstop for an adb too old to support it. Unplugging the phone now
+> reconciles the device list instead of leaving dead windows behind.
+
 `refreshDevices()` runs on demand only; there is no `adb track-devices` stream, no periodic health check, and no reaction to a device disappearing. Meanwhile `openWindows` keeps reporting windows whose processes are dead-but-not-yet-exited, and `DeviceModel` keeps stale model/package data.
 
 **Fix:** start `adb track-devices` as a long-lived process (`Process.start(adb, ['-s', id, 'track-devices'])` or the global form) and reconcile:
@@ -129,11 +164,21 @@ This is the difference between "a demo" and "a desktop".
 
 ### P0-6. Packaged build cannot find its own engine
 
+> **Status, v1.1: fixed.** `EngineLocator` tries `engine/` next to the
+> executable first and then walks the remaining candidates, and
+> `verifyEngineFiles` checks that the resolved directory actually contains the
+> client and the server jar before it is used.
+
 `EngineLocator.locate()` (`engine_locator.dart:24-45`) only looks for `dist/scrcpy-win64` walking up from the exe, then `PATH`. The packaged layout is `dist/AndroidDex/engine/`. It works today only because walking up three levels from `dist/AndroidDex/` lands on the repo root — i.e. the shipped app is not relocatable. `scripts/package.ps1` papers over it with `Android Desktop.cmd` setting `ANDROID_DESKTOP_ENGINE`.
 
 **Fix:** resolution order should be `1) $ANDROID_DESKTOP_ENGINE 2) <exeDir>/engine 3) <exeDir>/scrcpy-win64 4) dist/scrcpy-win64 walking up 5) PATH`. Add a startup assertion that the resolved directory contains `scrcpy.exe`, `scrcpy-server`, `adb.exe` and show a specific error per missing file (you already have a nice error panel).
 
 ### P0-7. Flutter overlays render *under* the app windows
+
+> **Status, v1.1: fixed.** `overlayVisible` is a `ValueNotifier` that the
+> window layer observes, and `Win32WindowService.setChildVisible` hides every
+> embedded child HWND while any Flutter overlay is open — so the app drawer,
+> settings and notification centre render on top.
 
 Child HWNDs are separate windows; Flutter content cannot paint over them. The app drawer, settings dialog, notification centre and media overlay are all Flutter overlays in the root `Stack` (`desktop_screen.dart:126-178`), so each one is visually clipped by every embedded window. You can see the symptom in `ui_pass_drawer.png`: a strip of the previous window is painted over the drawer.
 
@@ -142,6 +187,10 @@ Child HWNDs are separate windows; Flutter content cannot paint over them. The ap
 **Fix (better, later):** reserve a "shell region" (dock + a taskbar) and force-maximize windows into the remaining area while an overlay is open, so the shell never needs to cover a stream.
 
 ### P0-8. Title bar detaches from the surface when a window is pushed past an edge
+
+> **Status, v1.1: fixed.** `_setBounds` clamps once, before anything is
+> applied, so the Flutter chrome and the native child are positioned from the
+> same clamped rectangle instead of being clamped separately.
 
 `build()` clamps the card position (`embedded_window_layer.dart:430-431`) but `_moveNative()` uses the raw `_bounds` (`:233`). Drag a window against the right or bottom edge and the Flutter chrome stays clamped while the Android surface keeps moving — visible tear between the two.
 
@@ -152,6 +201,10 @@ Child HWNDs are separate windows; Flutter content cannot paint over them. The ap
 ## 3. P1 — what "first-class" actually requires
 
 ### P1-1. One-second rebuild of the entire shell
+
+> **Status, v1.1: fixed.** The clock is isolated in `_TickingAnalogClock`, so
+> the 1 Hz tick rebuilds that widget only. `_syncLayerState` is driven from
+> `initState`/`didUpdateWidget` and the timer, not from `build()`.
 
 `desktop_screen.dart:35-36` ticks `setState` every second for the clock. That rebuilds the whole `Scaffold` tree, including `EmbeddedWindowLayer` (whose `build` mutates `_bounds`/`_zOrder` via `_syncLayerState` and schedules post-frame native syncs), the icon grid and the dock.
 
@@ -424,29 +477,33 @@ Also: your `scrcpy-server` is at v5.0.1. Check it against Android 17 *before* th
 
 ## 11. Prioritised backlog
 
-**Week 1 — "stop the bleeding" (all small)**
-1. P0-1 remove `+`, add explicit relaunch.
-2. P0-2 split move/resize, no synthetic `WM_SIZE` during drag.
-3. P0-4 graceful close.
-4. P0-6 engine locator `engine/`.
-5. P0-8 clamp in one place.
-6. UTF-8 decoding; log `wm` failures.
-7. `-b` presets + `--max-fps=60` + `--audio-buffer`.
+> **Status, v1.1:** items 1-10, 16 and 18 are done. Item 17 is half done -
+> the signing config and licence shipping exist, but there is no keystore and
+> no installer (deliberately deferred). Items 11-15 and 19-20 are still open.
 
-**Week 2-3 — "feels like a desktop"**
-8. P0-5 device tracking + window/device reconciliation.
-9. P0-7 hide-all for overlays.
-10. P1-1 clock rebuild isolation; P1-3 Back/Home/Recents.
-11. P1-9 UI scale (density follows window).
-12. P1-10 zero-touch companion setup (allow_listener + grants + whitelist).
-13. P1-2 deferred focus + hook watchdog.
+**Week 1 - "stop the bleeding" (all small)**
+1. [x] P0-1 remove `+`, add explicit relaunch.
+2. [x] P0-2 split move/resize, no synthetic `WM_SIZE` during drag.
+3. [x] P0-4 graceful close.
+4. [x] P0-6 engine locator `engine/`.
+5. [x] P0-8 clamp in one place.
+6. [x] UTF-8 decoding; log `wm` failures.
+7. [x] `-b` presets + `--max-fps=60` + `--audio-buffer`.
 
-**Month 2 — "it is a product"**
-14. P1-7/P1-8 notification and media parity (keys, icons, actions, reply, interpolation).
-15. P1-5 clipboard/shortcut policy; P1-4 clipboard-paste IME bridge.
-16. P0-3 idempotent geometry with a single owner.
-17. Signing for APK + Exe, installer, licences, single-instance guard, install/upgrade flow for the companion.
-18. Test suite for argv/policy/bounds + CI.
+**Week 2-3 - "feels like a desktop"**
+8. [x] P0-5 device tracking + window/device reconciliation.
+9. [x] P0-7 hide-all for overlays.
+10. [x] P1-1 clock rebuild isolation; P1-3 Back/Home/Recents.
+11. [ ] P1-9 UI scale (density follows window).
+12. [ ] P1-10 zero-touch companion setup (allow_listener + grants + whitelist).
+13. [ ] P1-2 deferred focus + hook watchdog.
+
+**Month 2 - "it is a product"**
+14. [ ] P1-7/P1-8 notification and media parity (keys, icons, actions, reply, interpolation).
+15. [ ] P1-5 clipboard/shortcut policy; P1-4 clipboard-paste IME bridge.
+16. [x] P0-3 idempotent geometry with a single owner.
+17. [~] Signing for APK + Exe, installer, licences, single-instance guard, install/upgrade flow for the companion. Signing config and licence shipping done; keystore and installer deliberately not.
+18. [x] Test suite for argv/policy/bounds + CI.
 
 **Quarter — "architecture"**
 19. "Full desktop" mode (single display, Android window management) behind a toggle; measure CPU/GPU per window in both modes.
