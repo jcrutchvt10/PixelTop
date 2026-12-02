@@ -1,0 +1,26 @@
+# Line endings
+#
+# The tree is imported on Windows but built by CI on windows-latest and read
+# by contributors on any platform, so text is normalised to LF in the
+# repository and the two Gradle wrapper scripts declare the ending their
+# interpreter wants:
+#
+#   gradlew.bat  cmd.exe parses .bat files line by line; CRLF is what the
+#                shell, editors and `gradle wrapper` itself produce, so keep it.
+#   gradlew      POSIX sh; the shebang and the `set -e` preamble must be LF or
+#                the kernel rejects the script with "bad interpreter".
+gradlew     text eol=lf
+gradlew.bat text eol=crlf
+*.sh        text eol=lf
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+*.ps1       text eol=crlf
+
+# Byte-exact
+*.jar  binary
+*.png  binary
+*.ico  binary
+*.ttf  binary
+*.so   binary
+*.dll  binary
+*.exe  binary
