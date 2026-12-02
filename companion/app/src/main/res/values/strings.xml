@@ -2,5 +2,17 @@
 <resources>
     <string name="app_name">Android Desktop Companion</string>
     <string name="channel_status">Android Desktop status</string>
-    <string name="notification_text">Companion bridge active â€” forwards notifications, volume and media to the host.</string>
+    <string name="notification_text">Companion bridge active — forwards notifications, volume and media to the host.</string>
+
+    <string name="subtitle">Bridges notifications, media and volume to the Android Desktop host over a local WebSocket (adb reverse tcp:18765).</string>
+    <string name="action_start_bridge">Start bridge</string>
+    <string name="action_stop_bridge">Stop bridge</string>
+    <string name="action_grant_notification_access">Grant notification access</string>
+    <string name="action_toggle_auto_start">Toggle auto-start on boot</string>
+
+    <string name="status_line">Connected: %1$s\nNotification access: %2$s\nAuto-start on boot: %3$s\nHost URL: %4$s</string>
+    <string name="status_yes">yes</string>
+    <string name="status_no">no</string>
+    <string name="status_granted">granted</string>
+    <string name="status_not_granted">not granted</string>
 </resources>

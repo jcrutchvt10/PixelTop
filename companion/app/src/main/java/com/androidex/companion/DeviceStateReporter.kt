@@ -271,15 +271,28 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
 
     private fun notificationListenerEnabled(): Boolean {
         return try {
-            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            manager.isNotificationListenerAccessGranted(
-                android.content.ComponentName(context, DexNotificationListenerService::class.java)
-            )
+            // isNotificationListenerAccessGranted landed in API 27 (O_MR1); minSdk is 26,
+            // so API 26 falls through to the settings string the platform itself reads.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                manager.isNotificationListenerAccessGranted(
+                    android.content.ComponentName(context, DexNotificationListenerService::class.java)
+                )
+            } else {
+                enabledNotificationListeners()
+            }
         } catch (_: Exception) {
-            // Fallback for very old builds.
-            val enabled = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: return false
-            enabled.contains(context.packageName)
+            // Some OEM builds throw from the manager; the setting is the ground truth.
+            enabledNotificationListeners()
         }
+    }
+
+    private fun enabledNotificationListeners(): Boolean {
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            "enabled_notification_listeners",
+        ) ?: return false
+        return enabled.contains(context.packageName)
     }
 
     private fun healthName(value: Int): String = when (value) {

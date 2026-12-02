@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!--
+      Lint suggests merging mipmap-anydpi-v26 into mipmap-anydpi because minSdk
+      is 26. AAPT disagrees: <adaptive-icon> is only a valid resource element
+      from API 26, so in an unversioned folder the file is rejected and
+      mipmap/ic_launcher stops resolving (the manifest then fails to link).
+      The qualifier is load-bearing, so the warning is suppressed here rather
+      than "fixed".
+    -->
+    <issue id="ObsoleteSdkInt">
+        <ignore path="src/main/res/mipmap-anydpi-v26" />
+    </issue>
+</lint>

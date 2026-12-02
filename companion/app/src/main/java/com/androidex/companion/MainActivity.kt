@@ -23,22 +23,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "Android Desktop Companion"
+            text = getString(R.string.app_name)
             textSize = 22f
         }
         val subtitle = TextView(this).apply {
-            text = "Bridges notifications, media and volume to the Android Desktop host over a local WebSocket (adb reverse tcp:18765)."
+            text = getString(R.string.subtitle)
             textSize = 14f
             setPadding(0, 16, 0, 32)
         }
         statusView = TextView(this).apply {
-            text = "Status: unknown"
             textSize = 14f
         }
-        val startButton = Button(this).apply { text = "Start bridge" }
-        val stopButton = Button(this).apply { text = "Stop bridge" }
-        val grantButton = Button(this).apply { text = "Grant notification access" }
-        val autoStartButton = Button(this).apply { text = "Toggle auto-start on boot" }
+        val startButton = Button(this).apply { text = getString(R.string.action_start_bridge) }
+        val stopButton = Button(this).apply { text = getString(R.string.action_stop_bridge) }
+        val grantButton = Button(this).apply { text = getString(R.string.action_grant_notification_access) }
+        val autoStartButton = Button(this).apply { text = getString(R.string.action_toggle_auto_start) }
 
         startButton.setOnClickListener { DexConnectionService.start(this); refreshStatus() }
         stopButton.setOnClickListener { DexConnectionService.stop(this); refreshStatus() }
@@ -71,19 +70,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshStatus() {
         val listenerEnabled = notificationListenerEnabled()
-        statusView.text = buildString {
-            append("Connected: ")
-            append(if (DexConnectionService.isConnected()) "yes" else "no")
-            append('\n')
-            append("Notification access: ")
-            append(if (listenerEnabled) "granted" else "not granted")
-            append('\n')
-            append("Auto-start on boot: ")
-            append(CompanionPrefs.autoStart(this@MainActivity))
-            append('\n')
-            append("Host URL: ")
-            append(CompanionPrefs.hostUrl(this@MainActivity))
-        }
+        statusView.text = getString(
+            R.string.status_line,
+            getString(if (DexConnectionService.isConnected()) R.string.status_yes else R.string.status_no),
+            getString(if (listenerEnabled) R.string.status_granted else R.string.status_not_granted),
+            CompanionPrefs.autoStart(this).toString(),
+            CompanionPrefs.hostUrl(this),
+        )
     }
 
     private fun notificationListenerEnabled(): Boolean {
