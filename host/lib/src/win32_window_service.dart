@@ -47,6 +47,7 @@ class Win32WindowService {
   static final _getLastError = _kernel32.lookupFunction<_GetLastErrorNative, _GetLastError>('GetLastError');
   static final _isWindow = _user32.lookupFunction<_IsWindowNative, _IsWindow>('IsWindow');
   static final _getCurrentProcessId = _kernel32.lookupFunction<_GetCurrentProcessIdNative, _GetCurrentProcessId>('GetCurrentProcessId');
+  static final _getSystemMetrics = _user32.lookupFunction<_GetSystemMetricsNative, _GetSystemMetrics>('GetSystemMetrics');
 
   static int _enumTargetProcessId = 0;
   static final List<int> _matchedWindows = [];
@@ -322,9 +323,61 @@ class Win32WindowService {
   static int _pendingFocusHwnd = 0;
   static final _focusRects = <int, List<int>>{};
 
+  static bool get isKeyboardFocusBridgeInstalled => _mouseHook != null;
+
+  // Hook liveness/health for diagnostics + watchdog. _lastHookEventMicros is
+  // stamped on every button event the hook sees; if Windows silently drops
+  // the LL hook (LowLevelHooksTimeout), events stop and ensure* reinstalls.
+  static int _hookEventCount = 0;
+  static int _lastHookEventMicros = 0;
+  static int _focusTransferCount = 0;
+  static DateTime? _lastFocusTransferAt;
+
+  static String get keyboardBridgeStatus {
+    if (!isSupported) return 'keyboardBridge=unsupported platform';
+    if (_mouseHook == null) return 'keyboardBridge=NOT INSTALLED (typing in app windows will not work)';
+    final lastSecs = _lastHookEventMicros == 0 ? -1 : (DateTime.now().microsecondsSinceEpoch - _lastHookEventMicros) ~/ 1000000;
+    return 'keyboardBridge=installed hook=$_mouseHook events=$_hookEventCount lastEventAge=${lastSecs}s rects=${_focusRects.length} transfers=$_focusTransferCount lastTransfer=${_lastFocusTransferAt?.toIso8601String() ?? 'never'}';
+  }
+
+  /// Install the bridge if needed; reinstall if Windows appears to have
+  /// silently dropped the LL hook (no button event seen for >30s). Safe to
+  /// call every timer tick: the common path is a couple of field reads.
+  static void ensureKeyboardFocusBridge(int hostHwnd) {
+    if (!isSupported) return;
+    if (_mouseHook == null) {
+      installKeyboardFocusBridge(hostHwnd);
+      return;
+    }
+    final last = _lastHookEventMicros;
+    if (last != 0 && DateTime.now().microsecondsSinceEpoch - last > 30 * 1000000) {
+      final hook = _mouseHook;
+      _mouseHook = null;
+      if (hook != null) _unhookWindowsHookEx(hook);
+      installKeyboardFocusBridge(hostHwnd);
+    }
+  }
+
+  /// Full virtual-screen rect (all monitors, negative origin allowed).
+  static ({int x, int y, int width, int height}) virtualScreenRect() {
+    return (
+      x: _getSystemMetrics(76), // SM_XVIRTUALSCREEN
+      y: _getSystemMetrics(77), // SM_YVIRTUALSCREEN
+      width: _getSystemMetrics(78), // SM_CXVIRTUALSCREEN
+      height: _getSystemMetrics(79), // SM_CYVIRTUALSCREEN
+    );
+  }
+
+  /// Move/resize any window (used to restore the host window itself).
+  static bool moveTopLevelWindow(int hwnd, int x, int y, int width, int height) {
+    if (!isSupported || hwnd == 0) return false;
+    return _setWindowPos(hwnd, 0, x, y, width, height, _swpShowWindow | _swpNoZOrder) != 0;
+  }
+
   static void installKeyboardFocusBridge(int hostHwnd) {
     if (!isSupported || _mouseHook != null) return;
     _mouseHook = _setWindowsHookEx(_whMouseLl, Pointer.fromFunction<_MouseHookProcNative>(_mouseHookProc, 0), 0, 0);
+    _lastHookEventMicros = DateTime.now().microsecondsSinceEpoch;
   }
 
   /// A focus target requested from inside the mouse hook, if any.
@@ -346,7 +399,12 @@ class Win32WindowService {
   static bool drainPendingFocus() {
     final hwnd = takePendingFocus();
     if (hwnd == 0) return false;
-    return applyForeignFocus(hwnd);
+    final ok = applyForeignFocus(hwnd);
+    if (ok) {
+      _focusTransferCount++;
+      _lastFocusTransferAt = DateTime.now();
+    }
+    return ok;
   }
 
   static void disposeKeyboardFocusBridge() {
@@ -366,6 +424,11 @@ class Win32WindowService {
   static void removeFocusTarget(int hwnd) => _focusRects.remove(hwnd);
 
   static int _mouseHookProc(int nCode, int wParam, int lParam) {
+    if (nCode >= 0 &&
+        (wParam == _wmLButtonDown || wParam == _wmLButtonUp || wParam == _wmRButtonDown || wParam == _wmRButtonUp)) {
+      _hookEventCount++;
+      _lastHookEventMicros = DateTime.now().microsecondsSinceEpoch;
+    }
     if (nCode >= 0 && (wParam == _wmLButtonDown || wParam == _wmRButtonDown) && _focusRects.isNotEmpty) {
       final info = Pointer<_MsllHookStruct>.fromAddress(lParam).ref;
       for (final entry in _focusRects.entries) {
@@ -425,7 +488,9 @@ class Win32WindowService {
   static const _sizeRestored = 0;
   static const _whMouseLl = 14;
   static const _wmLButtonDown = 0x0201;
+  static const _wmLButtonUp = 0x0202;
   static const _wmRButtonDown = 0x0204;
+  static const _wmRButtonUp = 0x0205;
   static const _gaRoot = 2;
 }
 
@@ -486,6 +551,9 @@ typedef _IsWindow = int Function(int hWnd);
 
 typedef _GetCurrentProcessIdNative = Uint32 Function();
 typedef _GetCurrentProcessId = int Function();
+
+typedef _GetSystemMetricsNative = Int32 Function(Int32 nIndex);
+typedef _GetSystemMetrics = int Function(int nIndex);
 
 typedef _GetCurrentThreadIdNative = Uint32 Function();
 typedef _GetCurrentThreadId = int Function();

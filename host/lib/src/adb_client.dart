@@ -8,6 +8,14 @@ class AdbClient {
   /// Path to adb.exe. If null, resolution happens in [AdbClient.create].
   String? adbPath;
 
+  /// Optional root accelerator. Core features never REQUIRE root; the
+  /// unprivileged `adb shell` path always runs first. When this is true and
+  /// that path fails, we probe `su -c id` once (cached) and retry the SAME
+  /// command as root. Default OFF: staying unprivileged is the safe default.
+  bool rootFallback = false;
+
+  bool? _rootProbe;
+
   /// Decoding for adb output: adb emits UTF-8 regardless of the host codepage.
   static const _utf8 = Utf8Decoder(allowMalformed: true);
 
@@ -126,6 +134,39 @@ class AdbClient {
 
   Future<String> shell(String deviceId, String command, {Duration timeout = const Duration(seconds: 30)}) {
     return _run(['-s', deviceId, 'shell', command], timeout: timeout);
+  }
+
+  /// True when `adb shell su -c id` yields uid=0. Probed once, cached.
+  /// Times out / fails closed (no root) rather than throwing.
+  Future<bool> probeRoot(String deviceId) async {
+    if (_rootProbe != null) return _rootProbe!;
+    try {
+      final out = await _run(['-s', deviceId, 'shell', 'su', '-c', 'id'], timeout: const Duration(seconds: 5));
+      _rootProbe = out.contains('uid=0');
+    } catch (_) {
+      _rootProbe = false;
+    }
+    return _rootProbe!;
+  }
+
+  /// Run [command] as root via `su -c`. Never the default; see [rootFallback].
+  Future<String> shellAsRoot(String deviceId, String command, {Duration timeout = const Duration(seconds: 30)}) {
+    return _run(['-s', deviceId, 'shell', 'su', '-c', command], timeout: timeout);
+  }
+
+  /// Unprivileged `adb shell` first; if that FAILS and [rootFallback] is on
+  /// and root is present, retry the identical command as root. Root is an
+  /// accelerator for a shell-already-capable action, never a requirement.
+  Future<String> shellOrRoot(String deviceId, String command, {Duration timeout = const Duration(seconds: 30)}) async {
+    try {
+      return await shell(deviceId, command, timeout: timeout);
+    } on AdbException {
+      if (!rootFallback) rethrow;
+      if (await probeRoot(deviceId)) {
+        return await shellAsRoot(deviceId, command, timeout: timeout);
+      }
+      rethrow;
+    }
   }
 
   Future<String> getModel(String deviceId) async {

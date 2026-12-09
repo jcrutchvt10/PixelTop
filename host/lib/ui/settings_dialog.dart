@@ -8,6 +8,7 @@ import '../src/app_data_paths.dart';
 import '../src/desktop_settings_service.dart';
 import '../src/dex_controller.dart';
 import '../src/win32_file_dialog.dart';
+import '../src/win32_window_service.dart';
 import 'desktop_widgets.dart';
 import 'dialogs.dart';
 
@@ -193,6 +194,65 @@ class _SettingsDialogState extends State<SettingsDialog> {
     }
   }
 
+  Widget _checkRow(bool ok, String label, String detail) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Icon(
+            ok ? Icons.check_circle_rounded : Icons.cancel_rounded,
+            size: 18,
+            color: ok ? const Color(0xFF65C18C) : const Color(0xFFFF8B8B),
+          ),
+          const SizedBox(width: 10),
+          Expanded(child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 13))),
+          Flexible(
+            child: Text(detail,
+                textAlign: TextAlign.end, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// First-run-style health checklist: every subsystem the shell needs,
+  /// with the failing one named instead of a silent dead keyboard etc.
+  Widget _setupChecklist() {
+    final c = controller;
+    final bridge = Win32WindowService.keyboardBridgeStatus;
+    return Card(
+      color: Colors.white.withValues(alpha: 0.06),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: Colors.white12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Setup checklist',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: Colors.white)),
+            const SizedBox(height: 8),
+            _checkRow(c.engine != null, 'Engine (scrcpy fork)', c.engine?.directory ?? (c.engineError ?? 'not found')),
+            _checkRow(c.selected != null, 'Device attached (adb)', c.selected?.model ?? 'none'),
+            _checkRow(c.tunnelReady, 'Companion tunnel (adb reverse :18765)', c.tunnelReady ? 'ready' : 'pending'),
+            _checkRow(
+              c.companion.connected,
+              'Companion connected',
+              c.companion.connected ? (c.companion.deviceModel.isEmpty ? 'connected' : c.companion.deviceModel) : 'open the companion app on the phone',
+            ),
+            _checkRow(
+              bridge.contains('installed') && !bridge.contains('NOT INSTALLED'),
+              'Keyboard bridge',
+              bridge,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildDeviceTab() {
     final dev = controller.selected;
     final model = dev?.model ?? 'No device connected';
@@ -205,6 +265,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          _setupChecklist(),
+          const SizedBox(height: 24),
           const Text(
             'Connected Device',
             style: TextStyle(
@@ -975,6 +1037,17 @@ class _SettingsDialogState extends State<SettingsDialog> {
             },
           ),
           const SizedBox(height: 12),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            value: settings.useRootFallback,
+            title: const Text('Root fallback (rooted devices)', style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
+            subtitle: const Text('Optional accelerator only. The unprivileged adb-shell path always runs first; if it FAILS and `su` is available, retry the same command as root. Nothing requires root. Default off.', style: TextStyle(color: Colors.white60, fontSize: 12)),
+            onChanged: (value) {
+              settings.update(rootFallback: value);
+              setState(() {});
+            },
+          ),
+          const SizedBox(height: 12),
           Wrap(
             spacing: 12,
             children: [
@@ -1045,6 +1118,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
             spacing: 12,
             runSpacing: 12,
             children: [
+              OutlinedButton.icon(
+                onPressed: () => showShortcutsDialog(context),
+                icon: const Icon(Icons.keyboard_rounded, size: 18),
+                label: const Text('Keyboard shortcuts'),
+              ),
               OutlinedButton.icon(
                 onPressed: () async {
                   final messenger = ScaffoldMessenger.of(context);

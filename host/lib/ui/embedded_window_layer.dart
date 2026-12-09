@@ -8,10 +8,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../src/app_data_paths.dart';
+import '../src/desktop_settings_service.dart';
 import '../src/dex_controller.dart';
 import '../src/scrcpy_manager.dart';
 import '../src/win32_window_service.dart';
 import 'desktop_widgets.dart';
+
+/// Height of the Flutter-owned title bar above the native (embedded) child.
+const _kTitleHeight = 38.0;
+
+/// Width of the Flutter-owned frame around the embedded SDL child.
+///
+/// The native child HWND is inset by this on the left/right/bottom, so that
+/// strip stays part of the Flutter tree: native child windows hit-test above
+/// the entire Flutter render tree, so any Flutter resize handle placed over
+/// the child area (the old bottom-right grip) can never receive a pointer
+/// event. Handles in the frame strip are reachable.
+const _kFrameInset = 14.0;
+
+// Resize edge bitmask.
+const _edgeLeft = 1;
+const _edgeRight = 2;
+const _edgeTop = 4;
+const _edgeBottom = 8;
 
 class EmbeddedWindowLayer extends StatefulWidget {
   const EmbeddedWindowLayer({super.key, required this.controller, this.underlay, this.overlayVisible});
@@ -43,6 +62,10 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   bool _loaded = false;
   bool _postFrameSyncScheduled = false;
   bool _overlaysOpen = false;
+  bool _placementRestored = false;
+  ({int x, int y, int width, int height})? _lastHostRect;
+  DateTime? _lastPlacementSave;
+  bool _placementDirty = false;
 
   DexController get controller => widget.controller;
 
@@ -127,6 +150,72 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     );
   }
 
+  /// Focus rects are in SCREEN coordinates and must match the child HWND's
+  /// ACTUAL screen rect. Computing them from card bounds goes stale whenever
+  /// the host window moves to another monitor (especially across a DPI
+  /// change, where the child HWND itself is not repositioned until the next
+  /// card move): clicks then never match a rect, the mouse-hook focus bridge
+  /// never fires, and the embedded SDL window silently gets no keyboard.
+  /// Refresh from GetWindowRect on every retry-timer tick (cheap: one FFI
+  /// call per window, no SetWindowPos), so rects always track reality.
+  void _refreshFocusTargetsIfHostMoved(List<RunningWindow> windows) {
+    if (!Win32WindowService.isSupported || !mounted || _hwnds.isEmpty) return;
+    for (final window in windows) {
+      final hwnd = _hwnds[window.id];
+      if (hwnd == null || _hidden[window.id] == true) continue;
+      if (!Win32WindowService.isLiveChildOf(hwnd, window.process.pid)) continue;
+      final wr = Win32WindowService.windowRect(hwnd);
+      if (wr.width <= 0 || wr.height <= 0) continue;
+      Win32WindowService.setFocusTarget(
+        hwnd,
+        left: wr.x,
+        top: wr.y,
+        right: wr.x + wr.width,
+        bottom: wr.y + wr.height,
+      );
+    }
+  }
+
+  /// Restore the host window to its saved placement (monitor + rect) once
+  /// settings are loaded. Skipped when the saved rect no longer overlaps
+  /// any attached monitor (e.g. a dock was unplugged).
+  void _restoreHostWindowPlacement() {
+    if (!Win32WindowService.isSupported) return;
+    final s = DesktopSettingsService.instance;
+    if (s.hostWinW < 320 || s.hostWinH < 200) return;
+    final host = Win32WindowService.findHostWindow();
+    if (host == null) return;
+    final vs = Win32WindowService.virtualScreenRect();
+    final overlapW = math.min(s.hostWinX + s.hostWinW, vs.x + vs.width) - math.max(s.hostWinX, vs.x);
+    final overlapH = math.min(s.hostWinY + s.hostWinH, vs.y + vs.height) - math.max(s.hostWinY, vs.y);
+    if (overlapW < 160 || overlapH < 120) return;
+    Win32WindowService.moveTopLevelWindow(host, s.hostWinX, s.hostWinY, s.hostWinW, s.hostWinH);
+  }
+
+  /// Persist host placement when it changes (throttled to one write / 5s;
+  /// continuous rect changes while dragging re-mark dirty and save later).
+  void _saveHostWindowPlacementIfChanged() {
+    if (!Win32WindowService.isSupported || !mounted) return;
+    final host = Win32WindowService.findHostWindow();
+    if (host == null) return;
+    final wr = Win32WindowService.windowRect(host);
+    if (wr.width < 320 || wr.height < 200) return; // minimized sentinel etc.
+    final last = _lastHostRect;
+    if (last != null && last.x == wr.x && last.y == wr.y && last.width == wr.width && last.height == wr.height && !_placementDirty) {
+      return;
+    }
+    _lastHostRect = wr;
+    final now = DateTime.now();
+    final sinceSave = _lastPlacementSave == null ? null : now.difference(_lastPlacementSave!);
+    if (sinceSave != null && sinceSave < const Duration(seconds: 5)) {
+      _placementDirty = true;
+      return;
+    }
+    _placementDirty = false;
+    _lastPlacementSave = now;
+    unawaited(DesktopSettingsService.instance.update(hostWinX: wr.x, hostWinY: wr.y, hostWinW: wr.width, hostWinH: wr.height));
+  }
+
   bool _syncLayerState(List<RunningWindow> windows) {
     final currentIds = windows.map((w) => w.id).toSet();
     final hadEmbedded = _hwnds.keys.toSet();
@@ -196,6 +285,20 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   Future<void> _tryEmbedPending() async {
     if (!_loaded || !mounted) return;
     final windows = controller.openWindows;
+    _refreshFocusTargetsIfHostMoved(windows);
+    // Install (initState races window creation) + watchdog-reinstall if
+    // Windows silently dropped the LL hook. See Win32WindowService.
+    final bridgeHost = Win32WindowService.findHostWindow();
+    if (bridgeHost != null) {
+      Win32WindowService.ensureKeyboardFocusBridge(bridgeHost);
+    }
+    // Backstop for the hook's one-shot focus timer (see Win32WindowService).
+    Win32WindowService.drainPendingFocus();
+    if (!_placementRestored && DesktopSettingsService.instance.isInitialized) {
+      _placementRestored = true;
+      _restoreHostWindowPlacement();
+    }
+    _saveHostWindowPlacementIfChanged();
     // Cheap idle path: nothing to embed and nothing changed → no EnumWindows,
     // no SetWindowPos, no setState. This timer runs every 750 ms forever.
     final pendingEmbed = windows.any((w) => _embedded[w.id] != true && !_embedFailed.contains(w.id));
@@ -240,16 +343,19 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   }
 
   _PhysicalRect _toPhysical(WindowBounds bounds, BuildContext context) {
-    const titleHeight = 38.0;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     // After SetParent the scrcpy HWND is a child of the Flutter host, so
     // SetWindowPos uses client-relative coordinates (the same space as this layer).
+    // The child is inset by _kFrameInset left/right/bottom (see the constant):
+    // the frame strip remains Flutter-owned and carries the resize handles.
     int even(int value) => value < 2 ? 2 : value & ~1;
+    final contentWidth = (bounds.width - 2 * _kFrameInset).clamp(2.0, double.infinity);
+    final contentHeight = (bounds.height - _kTitleHeight - _kFrameInset).clamp(2.0, double.infinity);
     return _PhysicalRect(
-      x: (bounds.x * dpr).round(),
-      y: ((bounds.y + titleHeight) * dpr).round(),
-      width: even((bounds.width * dpr).round()),
-      height: even(((bounds.height - titleHeight).clamp(2.0, double.infinity) * dpr).round()),
+      x: ((bounds.x + _kFrameInset) * dpr).round(),
+      y: ((bounds.y + _kTitleHeight) * dpr).round(),
+      width: even((contentWidth * dpr).round()),
+      height: even((contentHeight * dpr).round()),
     );
   }
 
@@ -266,7 +372,13 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     }
     final physical = _toPhysical(bounds, context);
     final previous = _lastPhysical[window.id];
-    if (previous == physical) return;
+    if (previous == physical) {
+      // Client-relative rect unchanged, but the host may have moved to
+      // another monitor: the SCREEN-space focus rect must still refresh.
+      final hostNow = Win32WindowService.findHostWindow();
+      if (hostNow != null) _updateFocusTarget(window.id, hwnd, physical, hostNow);
+      return;
+    }
     _lastPhysical[window.id] = physical;
     // Interactive drags never post a size event (resize storm); the commit in
     // _setBounds posts it exactly once.
@@ -365,6 +477,39 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
                 clipper: _WindowHoleClipper(holes),
                 child: widget.underlay,
               ),
+            if (ordered.isNotEmpty && !DesktopSettingsService.instance.focusHintDismissed)
+              Positioned(
+                top: 10,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: Material(
+                    color: const Color(0xE6141F2B),
+                    borderRadius: BorderRadius.circular(999),
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 14, right: 4, top: 4, bottom: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.keyboard_rounded, size: 16, color: Color(0xFF7CC4FF)),
+                          const SizedBox(width: 8),
+                          const Text('Click inside an app window to type with your keyboard',
+                              style: TextStyle(color: Colors.white, fontSize: 12)),
+                          IconButton(
+                            tooltip: 'Dismiss',
+                            iconSize: 16,
+                            onPressed: () {
+                              unawaited(DesktopSettingsService.instance.update(focusHintDismissed: true));
+                              setState(() {});
+                            },
+                            icon: const Icon(Icons.close_rounded, color: Colors.white70),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             for (final window in ordered)
               _EmbeddedWindowCard(
                 key: ValueKey(window.id),
@@ -449,12 +594,13 @@ class _EmbeddedWindowCard extends StatefulWidget {
 }
 
 class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
-  static const _titleHeight = 38.0;
+  static const _titleHeight = _kTitleHeight;
   late WindowBounds _bounds;
   Offset? _dragOrigin;
   WindowBounds? _dragBounds;
   Offset? _resizeOrigin;
   WindowBounds? _resizeBounds;
+  int _resizeEdges = 0;
 
   @override
   void initState() {
@@ -475,6 +621,95 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
 
   void _commitBounds(WindowBounds bounds) {
     widget.onBoundsChanged(bounds);
+  }
+
+  void _onResizeStart(int edges, Offset position) {
+    _resizeOrigin = position;
+    _resizeBounds = _bounds;
+    _resizeEdges = edges;
+  }
+
+  void _onResizeUpdate(Offset position) {
+    final origin = _resizeOrigin;
+    final start = _resizeBounds;
+    final edges = _resizeEdges;
+    if (origin == null || start == null || edges == 0) return;
+    final delta = position - origin;
+    const minW = 480.0;
+    const minH = 300.0;
+    var w = start.width;
+    var h = start.height;
+    if (edges & _edgeLeft != 0) w = start.width - delta.dx;
+    if (edges & _edgeRight != 0) w = start.width + delta.dx;
+    if (edges & _edgeTop != 0) h = start.height - delta.dy;
+    if (edges & _edgeBottom != 0) h = start.height + delta.dy;
+    w = w.clamp(minW, math.max(minW, widget.canvas.width)).toDouble();
+    h = h.clamp(minH, math.max(minH, widget.canvas.height)).toDouble();
+    var x = start.x;
+    var y = start.y;
+    // Opposite edge stays fixed when dragging left/top.
+    if (edges & _edgeLeft != 0) x = start.x + start.width - w;
+    if (edges & _edgeTop != 0) y = start.y + start.height - h;
+    final maxX = math.max(0.0, widget.canvas.width - w);
+    final maxY = math.max(0.0, widget.canvas.height - h);
+    x = x.clamp(0.0, maxX).toDouble();
+    y = y.clamp(0.0, maxY).toDouble();
+    _replaceBounds(start.copyWith(x: x, y: y, width: w, height: h));
+  }
+
+  void _onResizeEnd() {
+    _commitBounds(_bounds);
+    _resizeOrigin = null;
+    _resizeBounds = null;
+    _resizeEdges = 0;
+  }
+
+  /// Resize handles in the Flutter frame strip around the embedded child.
+  /// They must stay outside the native child's rect: anything under the
+  /// child HWND is unreachable (that was the old bottom-right grip bug).
+  List<Widget> _resizeHandles() {
+    const c = _kFrameInset;
+    const corner = c + 6;
+    Widget handle(int edges, MouseCursor cursor,
+        {double? left, double? right, double? top, double? bottom, double? width, double? height, bool grip = false}) {
+      return Positioned(
+        left: left,
+        right: right,
+        top: top,
+        bottom: bottom,
+        width: width,
+        height: height,
+        child: MouseRegion(
+          cursor: cursor,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (d) => _onResizeStart(edges, d.globalPosition),
+            onPanUpdate: (d) => _onResizeUpdate(d.globalPosition),
+            onPanEnd: (_) => _onResizeEnd(),
+            onPanCancel: _onResizeEnd,
+            child: grip
+                ? const Align(
+                    alignment: Alignment.bottomRight,
+                    child: Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.south_east_rounded, size: 15, color: Colors.white54),
+                    ),
+                  )
+                : const SizedBox.expand(),
+          ),
+        ),
+      );
+    }
+
+    return [
+      handle(_edgeLeft, SystemMouseCursors.resizeLeft, left: 0, top: _titleHeight, bottom: c, width: c),
+      handle(_edgeRight, SystemMouseCursors.resizeRight, right: 0, top: _titleHeight, bottom: c, width: c),
+      handle(_edgeBottom, SystemMouseCursors.resizeDown, bottom: 0, left: c, right: c, height: c),
+      handle(_edgeTop | _edgeLeft, SystemMouseCursors.resizeUpLeft, left: 0, top: _titleHeight, width: corner, height: corner),
+      handle(_edgeTop | _edgeRight, SystemMouseCursors.resizeUpRight, right: 0, top: _titleHeight, width: corner, height: corner),
+      handle(_edgeBottom | _edgeLeft, SystemMouseCursors.resizeDownLeft, left: 0, bottom: 0, width: corner, height: corner),
+      handle(_edgeBottom | _edgeRight, SystemMouseCursors.resizeDownRight, right: 0, bottom: 0, width: corner, height: corner, grip: true),
+    ];
   }
 
   @override
@@ -535,7 +770,9 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
                 ignoring: widget.embedded,
                 child: Container(
                 decoration: BoxDecoration(
-                  color: widget.embedded ? const Color(0x0002070D) : const Color(0xFF02070D),
+                  // Opaque even when embedded: paints the Flutter frame strip
+                  // around the inset native child (see _kFrameInset).
+                  color: widget.embedded ? const Color(0xFF0A141F) : const Color(0xFF02070D),
                   border: Border.all(color: const Color(0xFF263A4D)),
                   borderRadius: const BorderRadius.only(bottomLeft: Radius.circular(10), bottomRight: Radius.circular(10)),
                 ),
@@ -571,42 +808,7 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
           ],
           ),
           ),
-          if (!_bounds.maximized)
-            Positioned(
-              right: 0,
-              bottom: 0,
-              width: 30,
-              height: 30,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onPanStart: (details) {
-                  _resizeOrigin = details.globalPosition;
-                  _resizeBounds = _bounds;
-                },
-                onPanUpdate: (details) {
-                  final origin = _resizeOrigin;
-                  final start = _resizeBounds;
-                  if (origin == null || start == null) return;
-                  final delta = details.globalPosition - origin;
-                  _replaceBounds(start.copyWith(
-                    width: (start.width + delta.dx).clamp(480.0, widget.canvas.width).toDouble(),
-                    height: (start.height + delta.dy).clamp(300.0, widget.canvas.height).toDouble(),
-                  ));
-                },
-                onPanEnd: (_) {
-                  _commitBounds(_bounds);
-                  _resizeOrigin = null;
-                  _resizeBounds = null;
-                },
-                child: const Align(
-                  alignment: Alignment.bottomRight,
-                  child: Padding(
-                    padding: EdgeInsets.all(5),
-                    child: Icon(Icons.south_east_rounded, size: 17, color: Colors.white54),
-                  ),
-                ),
-              ),
-            ),
+          if (!_bounds.maximized) ..._resizeHandles(),
         ],
       ),
     );

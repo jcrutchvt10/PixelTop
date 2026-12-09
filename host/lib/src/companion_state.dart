@@ -216,7 +216,24 @@ class CompanionState extends ChangeNotifier {
         break;
       case 'device.pong':
         break;
+      case 'log':
+        _applyCompanionLog(message);
+        break;
     }
+  }
+
+  /// Free-form diagnostic lines from the companion (`log` frames), newest last.
+  final companionLogs = <String>[];
+  static const maxCompanionLogs = 200;
+
+  void _applyCompanionLog(Map<String, dynamic> message) {
+    final level = _stringValue(message, 'level', 'info');
+    final text = _stringValue(message, 'message');
+    companionLogs.add('[$level] $text');
+    if (companionLogs.length > maxCompanionLogs) {
+      companionLogs.removeAt(0);
+    }
+    notifyListeners();
   }
 
   void setConnected(bool value) {

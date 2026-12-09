@@ -44,13 +44,26 @@ class DesktopSettingsService extends ChangeNotifier {
   /// Zero-touch companion preparation (notification listener grant, battery
   /// exemption, service start) through the unprivileged shell.
   bool autoSetupCompanion = true;
+  /// Optional root accelerator (rooted devices). OFF by default: the
+  /// unprivileged `adb shell` path always runs first; root only retries a
+  /// FAILED privileged `wm`/`settings`/`input`/`am` command when `su` exists.
+  bool useRootFallback = false;
   static const _imePolicies = {'hide', 'local', 'fallback'};
   static const _videoCodecs = {'h264', 'h265', 'av1'};
   static const _bitrates = {'auto', '8M', '16M', '24M', '32M'};
   double iconScale = 1.0;
   double glassOpacity = 0.85;
+  // Host window placement (physical px; 0 = unset). Restored at startup so
+  // the shell reopens on the monitor/size the user left it on.
+  int hostWinX = 0;
+  int hostWinY = 0;
+  int hostWinW = 0;
+  int hostWinH = 0;
+  /// One-time "click inside the window to type" hint has been dismissed.
+  bool focusHintDismissed = false;
 
   bool _initialized = false;
+  bool get isInitialized => _initialized;
 
   /// Resolves the virtual-display density to pass to scrcpy/wm. When
   /// [displayDensity] is [densityMatchPhone] (`0`), uses the connected phone's
@@ -94,6 +107,7 @@ class DesktopSettingsService extends ChangeNotifier {
         companionAuthToken = json['companionAuthToken']?.toString() ?? '';
         mirrorViewOnly = json['mirrorViewOnly'] is bool ? json['mirrorViewOnly'] as bool : true;
         autoSetupCompanion = json['autoSetupCompanion'] is bool ? json['autoSetupCompanion'] as bool : true;
+        useRootFallback = json['useRootFallback'] is bool ? json['useRootFallback'] as bool : false;
         final storedIme = json['imePolicy']?.toString();
         if (storedIme == null || !_imePolicies.contains(storedIme)) {
           imePolicy = 'hide';
@@ -102,8 +116,10 @@ class DesktopSettingsService extends ChangeNotifier {
         }
         // v1 default was 'local', which renders the Android soft keyboard on
         // the virtual display (inside the desktop app window). Migrate it to
-        // the desktop-friendly 'hide'; typing still works because scrcpy
-        // injects PC keystrokes as a virtual HID keyboard.
+        // the desktop-friendly 'hide'; typing still works because the host
+        // launches scrcpy with --keyboard=sdk --raw-key-events, which injects
+        // PC keystrokes as display-targeted key events (not a HID keyboard -
+        // uhid would be a global device and could type into the phone).
         final settingsVersion = (json['settingsVersion'] as num?)?.toInt() ?? 1;
         if (settingsVersion < 2 && imePolicy == 'local') {
           imePolicy = 'hide';
@@ -116,6 +132,11 @@ class DesktopSettingsService extends ChangeNotifier {
         }
         iconScale = (json['iconScale'] as num?)?.toDouble() ?? 1.0;
         glassOpacity = (json['glassOpacity'] as num?)?.toDouble() ?? 0.85;
+        hostWinX = (json['hostWinX'] as num?)?.toInt() ?? 0;
+        hostWinY = (json['hostWinY'] as num?)?.toInt() ?? 0;
+        hostWinW = (json['hostWinW'] as num?)?.toInt() ?? 0;
+        hostWinH = (json['hostWinH'] as num?)?.toInt() ?? 0;
+        focusHintDismissed = json['focusHintDismissed'] == true;
       }
     } catch (_) {}
     notifyListeners();
@@ -139,6 +160,12 @@ class DesktopSettingsService extends ChangeNotifier {
     double? opacity,
     bool? mirror,
     bool? autoSetup,
+    bool? rootFallback,
+    int? hostWinX,
+    int? hostWinY,
+    int? hostWinW,
+    int? hostWinH,
+    bool? focusHintDismissed,
   }) async {
     if (preset != null) wallpaperPreset = preset;
     if (customPath != null) customImagePath = customPath;
@@ -157,6 +184,12 @@ class DesktopSettingsService extends ChangeNotifier {
     if (opacity != null) glassOpacity = opacity;
     if (mirror != null) mirrorViewOnly = mirror;
     if (autoSetup != null) autoSetupCompanion = autoSetup;
+    if (rootFallback != null) useRootFallback = rootFallback;
+    if (hostWinX != null) this.hostWinX = hostWinX;
+    if (hostWinY != null) this.hostWinY = hostWinY;
+    if (hostWinW != null) this.hostWinW = hostWinW;
+    if (hostWinH != null) this.hostWinH = hostWinH;
+    if (focusHintDismissed != null) this.focusHintDismissed = focusHintDismissed;
 
     notifyListeners();
     try {
@@ -180,6 +213,15 @@ class DesktopSettingsService extends ChangeNotifier {
         'glassOpacity': glassOpacity,
         'mirrorViewOnly': mirrorViewOnly,
         'autoSetupCompanion': autoSetupCompanion,
+        'useRootFallback': useRootFallback,
+        // NOTE: this.* — the update() parameters shadow these field names,
+        // so bare names here would write the (usually null) arguments and
+        // wipe previously saved values on unrelated updates.
+        'hostWinX': this.hostWinX,
+        'hostWinY': this.hostWinY,
+        'hostWinW': this.hostWinW,
+        'hostWinH': this.hostWinH,
+        'focusHintDismissed': this.focusHintDismissed,
       };
       await f.writeAsString(const JsonEncoder.withIndent('  ').convert(map));
     } catch (_) {}

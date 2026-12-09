@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../src/adb_client.dart';
 import '../src/app_data_paths.dart';
@@ -16,6 +17,7 @@ import '../src/engine_locator.dart';
 import '../src/protocol.dart';
 import '../src/scrcpy_manager.dart';
 import '../src/virtual_display_policy.dart';
+import '../src/win32_window_service.dart';
 
 /// What a wireless pairing attempt actually achieved.
 enum PairOutcome {
@@ -213,7 +215,13 @@ class DexController extends ChangeNotifier {
     // Engine children left behind by a crashed/killed previous session would
     // keep virtual displays alive on the phone.
     unawaited(_sweepOrphanEngines());
+    // And a scrcpy-server left on the device by a hard kill; kill it by pid
+    // (shell owns app_process; root fallback if enabled). Best-effort.
+    unawaited(_sweepOrphanServersOnDevice());
     await DesktopSettingsService.instance.init();
+    // Rooted-device accelerator, default off; only retries FAILED shell cmds.
+    _adb!.rootFallback = DesktopSettingsService.instance.useRootFallback;
+    DesktopSettingsService.instance.addListener(_syncRootFallback);
     await AppIconService.instance.init();
     await AppPrefsService.instance.init();
     _scrcpy?.appendExternalLog('adb=$adbPath');
@@ -228,6 +236,36 @@ class DexController extends ChangeNotifier {
     _devicePollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (!busy) unawaited(refreshDevices());
     });
+  }
+
+  /// Best-effort: kill any `scrcpy-server` (app_process) left on the device
+  /// after a crashed host. No scrcpy client is running yet at startup, so any
+  /// match is orphaned. Killing by explicit pid, never `killall app_process`.
+  Future<void> _sweepOrphanServersOnDevice() async {
+    final client = _adb;
+    String? deviceId = selected?.device.id;
+    if (deviceId == null && client != null) {
+      try {
+        final found = await client.devices();
+        for (final d in found) {
+          if (d.isReady) { deviceId = d.id; break; }
+        }
+      } catch (_) {}
+    }
+    if (deviceId == null || client == null) return;
+    try {
+      final out = await client.shell(deviceId, "ps -A -o PID,ARGS | grep scrcpy-server | grep -v grep");
+      final pids = <String>[];
+      for (final line in const LineSplitter().convert(out)) {
+        final t = line.trim();
+        if (t.isEmpty) continue;
+        final first = t.split(RegExp(r'\s+')).first;
+        if (int.tryParse(first) != null) pids.add(first);
+      }
+      if (pids.isEmpty) return;
+      await client.shellOrRoot(deviceId, 'kill ${pids.join(' ')}');
+      _scrcpy?.appendExternalLog('orphan sweep (device scrcpy-server): killed pids ${pids.join(',')}');
+    } catch (_) {}
   }
 
   /// Kills scrcpy.exe processes whose image lives in our engine directory —
@@ -252,14 +290,49 @@ class DexController extends ChangeNotifier {
     }
   }
 
+  bool _refreshing = false;
+  bool _refreshPending = false;
+  bool _everScanned = false;
+
+  /// True while a `refreshDevices` scan is in flight. The UI uses this to
+  /// avoid flashing the "connect a device" panel mid-refresh.
+  bool get isRefreshing => _refreshing;
+
+  /// True once at least one scan has completed. Avoids showing the
+  /// "connect a device" panel before we've actually checked.
+  bool get hasScanned => _everScanned;
+
+  /// Re-scan devices. **Single-flight**: overlapping calls (adb
+  /// `track-devices` push + 15 s poll + companion events + manual) coalesce;
+  /// if one arrives while scanning, exactly one extra pass runs after.
+  /// **Atomic swap**: `devices` is replaced as a whole; it is NEVER emptied
+  /// transiently while async adb queries are in flight, so listeners never
+  /// see `devices.isEmpty` for a connected phone.
   Future<void> refreshDevices() async {
     final client = _adb;
     if (client == null) return;
+    if (_refreshing) {
+      _refreshPending = true;
+      return;
+    }
+    _refreshing = true;
+    try {
+      do {
+        _refreshPending = false;
+        await _refreshDevicesOnce(client);
+      } while (_refreshPending);
+    } finally {
+      _refreshing = false;
+      _everScanned = true;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _refreshDevicesOnce(AdbClient client) async {
     await _guard(() async {
       await client.startServer();
       final found = await client.devices();
       final previousIds = devices.map((d) => d.device.id).join(',');
-      devices.clear();
       final readyDevices = found.where((d) => d.isReady).toList();
       final models = await Future.wait(readyDevices.map((d) async {
         try { return await client.getModel(d.id); } catch (_) { return d.id; }
@@ -271,15 +344,20 @@ class DexController extends ChangeNotifier {
       final systemPkgs = await Future.wait(readyDevices.map((d) async {
         try { return await client.listSystemPackages(d.id); } catch (_) { return <String>[]; }
       }));
-      for (var i = 0; i < readyDevices.length; i++) {
-        devices.add(DeviceModel(
-          device: readyDevices[i],
-          model: models[i],
-          userPackages: userPkgs[i],
-          systemPackages: systemPkgs[i],
-          displayDensity: densities[i],
-        ));
-      }
+      final next = <DeviceModel>[
+        for (var i = 0; i < readyDevices.length; i++)
+          DeviceModel(
+            device: readyDevices[i],
+            model: models[i],
+            userPackages: userPkgs[i],
+            systemPackages: systemPkgs[i],
+            displayDensity: densities[i],
+          ),
+      ];
+      // Atomic swap; never an intermediate empty list.
+      devices
+        ..clear()
+        ..addAll(next);
       if (devices.isEmpty) {
         selected = null;
         focusedWindowId = null;
@@ -474,8 +552,9 @@ class DexController extends ChangeNotifier {
     final device = selected?.device;
     final package = window.package;
     if (device == null || package == null) return;
+    if (!ScrcpyManager.isValidPackage(package)) return;
     await _guard(() async {
-      await adb.shell(
+      await adb.shellOrRoot(
         device.id,
         'am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $package --display 0',
       );
@@ -501,8 +580,9 @@ class DexController extends ChangeNotifier {
       closeWindow(window.id);
     }
     if (device == null) return;
+    if (!ScrcpyManager.isValidPackage(package)) return;
     await _guard(() async {
-      await adb.shell(device.id, 'am force-stop $package');
+      await adb.shellOrRoot(device.id, 'am force-stop $package');
       statusMessage = '$package quit.';
     });
   }
@@ -513,6 +593,11 @@ class DexController extends ChangeNotifier {
   Future<void> launchPackage(String package, {bool forceStop = false, bool multiInstance = false}) async {
     final device = selected;
     if (device == null) return;
+    if (!ScrcpyManager.isValidPackage(package)) {
+      lastError = 'Invalid package name: $package';
+      notifyListeners();
+      return;
+    }
     await _guard(() async {
       if (DesktopSettingsService.instance.applyWindowingPolicy) {
         await _displayPolicy?.applyDeviceDefaults(device.device.id);
@@ -546,7 +631,44 @@ class DexController extends ChangeNotifier {
     final displayId = window?.virtualDisplayId;
     if (device == null || displayId == null) return;
     await _guard(() async {
-      await adb.shell(device.id, 'input -d $displayId keyevent $keycode');
+      await adb.shellOrRoot(device.id, 'input -d $displayId keyevent $keycode');
+    });
+  }
+
+  /// Paste the PC clipboard into the focused app window, unicode-safe:
+  /// the companion sets the device clipboard, then Ctrl+V is injected as a
+  /// chord on that window's virtual display. Covers emoji/CJK/dead keys
+  /// that raw PC key events cannot express.
+  Future<void> pasteToFocusedWindow() async {
+    final window = focusedWindow;
+    final device = selected;
+    if (window == null || device == null) {
+      statusMessage = 'Focus an app window first, then paste.';
+      notifyListeners();
+      return;
+    }
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (text == null || text.isEmpty) {
+      statusMessage = 'PC clipboard is empty.';
+      notifyListeners();
+      return;
+    }
+    await sendCompanionMessage({'type': 'clipboard.set', 'text': text});
+    final displayId = window.virtualDisplayId;
+    if (displayId == null) {
+      statusMessage = 'Window display not ready yet — paste again in a moment.';
+      notifyListeners();
+      return;
+    }
+    await _guard(() async {
+      // KEYCODE_PASTE (279), not a Ctrl+V chord: Compose text fields ignore
+      // Ctrl+V arriving from the virtual keyboard, but handle KEYCODE_PASTE
+      // (verified on device). The clipboard was set by the companion above.
+      // Plain shell(), not shellOrRoot: `input keyevent` needs no privilege,
+      // and shellOrRoot's retry-as-root would paste a second copy if the
+      // first attempt were reported as failed after executing.
+      await adb.shell(device.device.id, 'input -d $displayId keyevent 279');
+      statusMessage = 'Pasted into ${window.package ?? 'focused window'}.';
     });
   }
 
@@ -580,7 +702,7 @@ class DexController extends ChangeNotifier {
       final displayId = window.virtualDisplayId;
       if (displayId == null) continue;
       try {
-        await adb.shell(device.id, 'wm density $density -d $displayId');
+        await adb.shellOrRoot(device.id, 'wm density $density -d $displayId');
       } catch (e) {
         _scrcpy?.appendExternalLog('windowing: FAILED `wm density $density -d $displayId`: $e');
       }
@@ -619,6 +741,7 @@ class DexController extends ChangeNotifier {
     buf.writeln('companionConnected=${companion.connected}');
     buf.writeln('device=${selected?.model ?? 'none'} (${selected?.device.id ?? 'none'})');
     buf.writeln('focusedWindow=${focusedWindowId ?? 'none'}');
+    buf.writeln(Win32WindowService.keyboardBridgeStatus);
     buf.writeln('memory: rss=${(ProcessInfo.currentRss >> 20)} MB peak=${(ProcessInfo.maxRss >> 20)} MB');
     buf.writeln('adb=${_adb?.adbPath ?? 'missing'}');
     buf.writeln('windows=${openWindows.length}');
@@ -663,7 +786,11 @@ class DexController extends ChangeNotifier {
     });
   }
 
-  void clearNotifications() => companion.clearNotifications();
+  void clearNotifications() {
+    companion.clearNotifications();
+    // Also clear on the device (NotificationListenerService.cancelAllNotifications).
+    unawaited(sendCompanionMessage({'type': 'notification.clear_all'}));
+  }
 
   void dismissNotification(String key) => companion.dismissNotification(key);
 
@@ -730,7 +857,7 @@ class DexController extends ChangeNotifier {
     ];
     for (final command in commands) {
       try {
-        await adb.shell(deviceId, command);
+        await adb.shellOrRoot(deviceId, command);
       } catch (e) {
         _scrcpy?.appendExternalLog('companion setup: `$command` failed: $e');
       }
@@ -787,14 +914,26 @@ class DexController extends ChangeNotifier {
   }
 
   Future<void> _startCompanionOnDevice(String deviceId) async {
+    // Never swallow silently: a failed start must be diagnosable from the
+    // engine log. (The user can still start it from the companion activity.)
+    // shellOrRoot: `DexConnectionService` is protected by a self-signature
+    // `START_BRIDGE` permission; on Android 17 an unprivileged `adb shell`
+    // (uid=2000) is DENIED, so we retry as root when the shell path fails
+    // AND root is present AND `useRootFallback` is on. Without root the
+    // unprivileged attempt + log still happens; nothing here REQUIRES root.
     try {
-      await adb.shell(deviceId, 'am start-foreground-service -n com.androidex.companion/.DexConnectionService');
-    } catch (_) {
-      try {
-        await adb.shell(deviceId, 'am startservice -n com.androidex.companion/.DexConnectionService');
-      } catch (_) {
-        // The user can still start it from the companion activity.
-      }
+      final out = await adb.shellOrRoot(deviceId, 'am start-foreground-service -n com.androidex.companion/.DexConnectionService');
+      _scrcpy?.appendExternalLog('companion start-foreground-service: ${out.trim()}');
+      return;
+    } catch (e) {
+      _scrcpy?.appendExternalLog('companion start-foreground-service failed: $e');
+    }
+    try {
+      final out = await adb.shellOrRoot(deviceId, 'am startservice -n com.androidex.companion/.DexConnectionService');
+      _scrcpy?.appendExternalLog('companion startservice fallback: ${out.trim()}');
+    } catch (e) {
+      _scrcpy?.appendExternalLog('companion startservice fallback failed: $e');
+      // The user can still start it from the companion activity.
     }
   }
 
@@ -829,6 +968,8 @@ class DexController extends ChangeNotifier {
     }
     if (packages.isEmpty) return;
     for (final pkg in packages) {
+      // A tampered session file must never inject shell args; skip invalid names.
+      if (!ScrcpyManager.isValidPackage(pkg)) continue;
       if (scrcpy.windows.any((w) => w.package == pkg)) continue;
       try {
         await launchPackage(pkg);
@@ -836,12 +977,46 @@ class DexController extends ChangeNotifier {
     }
   }
 
+  void _syncRootFallback() {
+    _adb?.rootFallback = DesktopSettingsService.instance.useRootFallback;
+  }
+
+  bool _shutdownStarted = false;
+
   @override
   void dispose() {
-    _devicePollTimer?.cancel();
-    unawaited(_adb?.stopTrackDevices());
-    _companionLink.dispose();
+    unawaited(shutdown());
     super.dispose();
+  }
+
+  /// Best-effort async teardown. dispose() can't await, so callers that can
+  /// (and tests) should `await shutdown()`. Idempotent.
+  ///
+  /// Order: stop tracking -> close all engine windows (graceful, kills the
+  /// scrcpy children; the Win32 kill-on-close job is the backstop) -> restore
+  /// any phone-wide windowing globals we changed (only if dirty) -> tear down
+  /// the companion link. The dirty-flag + snapshot next-launch restore in
+  /// VirtualDisplayPolicy remains as a backstop for a hard kill/crash.
+  Future<void> shutdown() async {
+    if (_shutdownStarted) return;
+    _shutdownStarted = true;
+    _devicePollTimer?.cancel();
+    _devicePollTimer = null;
+    DesktopSettingsService.instance.removeListener(_syncRootFallback);
+    final adbClient = _adb;
+    final deviceId = selected?.device.id;
+    try {
+      scrcpy.closeAll();
+    } catch (_) {}
+    try {
+      await adbClient?.stopTrackDevices();
+    } catch (_) {}
+    if (adbClient != null && deviceId != null) {
+      try {
+        await _displayPolicy?.restoreAfterUncleanShutdown(deviceId);
+      } catch (_) {}
+    }
+    _companionLink.dispose();
   }
 
   Future<void> _guard(Future<void> Function() action) async {

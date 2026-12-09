@@ -4,6 +4,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 import '../src/app_icon_service.dart';
+import '../src/desktop_settings_service.dart';
 import '../src/dex_controller.dart';
 
 class FrostedPanel extends StatelessWidget {
@@ -12,42 +13,51 @@ class FrostedPanel extends StatelessWidget {
     required this.child,
     this.padding = const EdgeInsets.all(20),
     this.radius = 26,
-    this.glassOpacity = 0.85,
+    this.glassOpacity,
   });
 
   final Widget child;
   final EdgeInsets padding;
   final double radius;
-  final double glassOpacity;
+
+  /// When null, follows `DesktopSettingsService.instance.glassOpacity`
+  /// (the "Frosted Glass Opacity" setting) live.
+  final double? glassOpacity;
 
   @override
   Widget build(BuildContext context) {
-    final double opacity = glassOpacity.clamp(0.0, 1.0).toDouble();
-    final double sigma = (1.0 - opacity) * 22.0 + 2.0;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-        child: Container(
-          padding: padding,
-          decoration: BoxDecoration(
-            color: Color.fromRGBO(17, 27, 40, opacity),
-            borderRadius: BorderRadius.circular(radius),
-            border: Border.all(
-              color: Colors.white.withValues(alpha: 0.10),
-              width: 1,
-            ),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black45,
-                blurRadius: 32,
-                offset: Offset(0, 16),
+    final settings = DesktopSettingsService.instance;
+    return ListenableBuilder(
+      listenable: settings,
+      builder: (context, _) {
+        final double opacity = (glassOpacity ?? settings.glassOpacity).clamp(0.0, 1.0).toDouble();
+        final double sigma = (1.0 - opacity) * 22.0 + 2.0;
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(radius),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+            child: Container(
+              padding: padding,
+              decoration: BoxDecoration(
+                color: Color.fromRGBO(17, 27, 40, opacity),
+                borderRadius: BorderRadius.circular(radius),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.10),
+                  width: 1,
+                ),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black45,
+                    blurRadius: 32,
+                    offset: Offset(0, 16),
+                  ),
+                ],
               ),
-            ],
+              child: child,
+            ),
           ),
-          child: child,
-        ),
-      ),
+        );
+      },
     );
   }
 }

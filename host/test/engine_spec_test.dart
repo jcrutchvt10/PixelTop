@@ -41,6 +41,17 @@ void main() {
       expect(spec.args, contains('--shortcut-mod=lctrl,lsuper'));
     });
 
+    test('raw SDK key events: shifted punctuation must not depend on SDL text input', () {
+      final spec = manager.specForApp('SERIAL', 'com.example.app');
+      // Mixed mode forwards digits/punct only via TEXT_INPUT, which never
+      // arrives for the embedded SDL child ('*', '!', '@' were dropped).
+      expect(spec.args, contains('--keyboard=sdk'));
+      expect(spec.args, contains('--raw-key-events'));
+      // UHID is a global HID device with no displayId: keystrokes could
+      // leak to the phone's foreground app. Never use it here.
+      expect(spec.args.join(' '), isNot(contains('uhid')));
+    });
+
     test('audio arg follows the setting', () {
       settings.audioEnabled = false;
       expect(manager.specForApp('SERIAL', 'p').args, contains('--no-audio'));

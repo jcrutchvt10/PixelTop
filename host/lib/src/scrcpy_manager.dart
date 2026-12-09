@@ -94,6 +94,14 @@ class ScrcpyManager {
     );
   }
 
+  /// Android package names are `[A-Za-z0-9_]` segments separated by `.`.
+  /// Anything else never reaches an `adb shell` string or scrcpy argv.
+  /// Names come from `pm list packages`, but `launchPackage` is also reachable
+  /// from UI, session restore, and a tampered session file.
+  static final RegExp _packagePattern = RegExp(r'^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$');
+
+  static bool isValidPackage(String package) => _packagePattern.hasMatch(package);
+
   /// Prefix grammar for --start-app (parsed by the fork's server):
   ///   '+' force-stop before start  (explicit "relaunch" only — never default)
   ///   '&' allow an additional task instance (MULTIPLE_TASK|NEW_DOCUMENT)
@@ -112,6 +120,9 @@ class ScrcpyManager {
     int? densityOverride,
     DesktopSettingsService? settingsOverride,
   }) {
+    if (!isValidPackage(package)) {
+      throw ArgumentError.value(package, 'package', 'invalid Android package name');
+    }
     final s = settingsOverride ?? DesktopSettingsService.instance;
     final width = s.displayWidth.clamp(640, 3840);
     final height = s.displayHeight.clamp(480, 2160);
@@ -141,6 +152,19 @@ class ScrcpyManager {
         // windows plus the phone would clobber each other. Explicit transfer
         // stays available via scrcpy's MOD+Shift+V (Ctrl+Shift+V here).
         '--no-clipboard-autosync',
+        // Raw SDK key events, NOT the default mixed mode and NOT uhid:
+        //  - mixed forwards digits/punctuation/shifted chars only via SDL
+        //    TEXT_INPUT -> INJECT_TEXT, which never arrives for the embedded
+        //    (reparented) SDL child, so '*', '!', '@' etc. were dropped while
+        //    plain letters (raw keycode path) worked.
+        //  - raw forwards every key as a display-targeted INJECT_KEYCODE
+        //    with metastate (Shift+8 -> AKEYCODE_STAR), bypassing text/IME.
+        //  - uhid would also work but is a global virtual HID device with
+        //    no displayId: keystrokes route to the focused display and can
+        //    leak into the phone's own foreground app (phone-parallel
+        //    invariant), so it is deliberately not used.
+        '--keyboard=sdk',
+        '--raw-key-events',
         '--shortcut-mod=lctrl,lsuper',
         // Phone-parallel invariants:
         //  - no `--stay-awake`: it writes the phone-global

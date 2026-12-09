@@ -163,3 +163,53 @@ Future<String?> showConnectDialog(
     ),
   );
 }
+
+/// Reference for keyboard shortcuts that are otherwise undiscoverable
+/// (scrcpy MOD is Ctrl here, because the host passes --shortcut-mod=lctrl,lsuper).
+Future<void> showShortcutsDialog(BuildContext context) {
+  const rows = <(String, String)>[
+    ('Click inside app window', 'Keyboard focus goes to that Android app'),
+    ('Click title bar', 'Drag to move window; double-click to maximize/restore'),
+    ('Drag frame edges/corners', 'Resize window (Android display follows)'),
+    ('Dock Paste button / Ctrl+Shift+V', 'Paste PC clipboard into focused app (emoji/CJK safe)'),
+    ('Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste inside the focused Android app'),
+    ('Shift+click title-bar X', 'Quit the Android app completely (default X only closes the window; app returns to phone)'),
+    ('Ctrl+Q', 'Close the focused app window (returns app to phone)'),
+    ('Ctrl+Backspace', 'Back (scrcpy shortcut) — or use dock Back/Home/Recents'),
+  ];
+  return showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Keyboard shortcuts'),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final (keys, action) in rows)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 170,
+                      child: Text(keys, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12)),
+                    ),
+                    Expanded(child: Text(action, style: const TextStyle(fontSize: 12))),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
+            const Text('Scrcpy shortcuts use Ctrl as the modifier (see Settings → Engine).',
+                style: TextStyle(fontSize: 11, color: Colors.white54)),
+          ],
+        ),
+      ),
+      actions: [
+        FilledButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Close')),
+      ],
+    ),
+  );
+}

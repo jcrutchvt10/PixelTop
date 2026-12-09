@@ -213,7 +213,7 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                       Expanded(
                         child: controller.engineError != null
                             ? _EngineErrorPanel(message: controller.engineError!)
-                            : controller.devices.isEmpty
+                            : controller.devices.isEmpty && controller.hasScanned && !controller.isRefreshing && !controller.busy
                                 ? _NoDevicePanel(onRefresh: controller.refreshDevices, onConnect: _connectWireless)
                                 : _DesktopIcons(controller: controller, onLaunch: _launch),
                       ),
@@ -500,26 +500,23 @@ class _DesktopIcons extends StatelessWidget {
   List<AppEntry> _desktopApps(DexController controller) {
     final all = controller.visibleApps;
     if (all.isEmpty) return const [];
-    const preferred = [
-      'com.google.android.apps.youtube',
-      'com.android.chrome',
-      'com.android.dialer',
-      'com.google.android.dialer',
-      'com.android.contacts',
-      'com.android.messaging',
-      'com.google.android.apps.messaging',
-      'com.android.documentsui',
-      'com.android.settings',
-      'com.android.camera2',
-    ];
+    // No hardcoded Android-version-specific package list. Prefer apps that
+    // are actually relevant NOW: currently open, or previously touched this
+    // session (appLocations / open windows); then alphabetical. Only apps in
+    // `all` (actually installed, `pm list packages`) can be picked at all.
     final picked = <AppEntry>[];
     final pickedPackages = <String>{};
-    for (final package in preferred) {
-      for (final app in all) {
-        if (app.package.toLowerCase() == package && !pickedPackages.contains(app.package)) {
-          picked.add(app);
-          pickedPackages.add(app.package);
-        }
+    final knownPackages = all.map((a) => a.package).toSet();
+    final relevant = <String>{
+      ...controller.openWindows.map((w) => w.package).whereType<String>(),
+      ...controller.appLocations.keys,
+    }.intersection(knownPackages).toList()
+      ..sort();
+    final byPackage = {for (final a in all) a.package: a};
+    for (final package in relevant) {
+      final app = byPackage[package];
+      if (app != null && pickedPackages.add(package)) {
+        picked.add(app);
       }
     }
     final remaining = all.where((a) => !pickedPackages.contains(a.package)).toList()
@@ -675,6 +672,13 @@ class _DesktopDock extends StatelessWidget {
               tooltip: focusedDisplayReady ? 'Recents (focused app window)' : 'Recents — focus an app window first',
               icon: Icons.layers_rounded,
               onPressed: focusedDisplayReady ? () => controller.sendNavKey(AndroidKeycodes.appSwitch) : null,
+            ),
+            _DockButton(
+              tooltip: focusedDisplayReady
+                  ? 'Paste PC clipboard into focused app (emoji/CJK safe)'
+                  : 'Paste — focus an app window first',
+              icon: Icons.content_paste_rounded,
+              onPressed: focusedDisplayReady ? () => controller.pasteToFocusedWindow() : null,
             ),
             const SizedBox(width: 10),
             Container(width: 1, height: 34, color: Colors.white12),

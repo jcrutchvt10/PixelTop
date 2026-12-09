@@ -203,7 +203,7 @@ class VirtualDisplayPolicy {
 
   Future<void> _tryShell(String deviceId, String command) async {
     try {
-      await adb.shell(deviceId, command);
+      await adb.shellOrRoot(deviceId, command);
     } catch (e) {
       // Best-effort: not every Android build exposes every wm subcommand —
       // but failures are surfaced instead of silently looking like success.
