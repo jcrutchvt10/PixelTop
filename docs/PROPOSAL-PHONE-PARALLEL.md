@@ -158,7 +158,7 @@ Landed and verified in this tree:
 - Server: `&` multi-instance prefix (`MULTIPLE_TASK|NEW_DOCUMENT`) and the `ANRDDX display=…` machine-readable line — **built and deployed**, verified on the device.
 - Client (`screen.c`): resize-echo gating — **source only**, needs the Linux cross-rebuild to reach `scrcpy.exe`.
 
-Still open: inline notification reply, wallpaper file picker (needs a plugin), per-window audio mute strategy, WCAG contrast pass, and the scrcpy Windows client rebuild.
+Inline notification reply is implemented (`notification.reply` + `_ReplySheet`; the fork replays the notification's `RemoteInput` `PendingIntent`). Machine-checked protocol contract additions landed; companion emits `group`, `battery_small`, `log`, `companion.disconnected`. Optional default-off root fallback (`su` retry of *failed* shell-level `wm`/`settings`/`input`/`am`, after unprivileged attempt; `rootFallback`) for rooted devices; nothing requires root. Graceful shutdown restores snapshot globals (dirty-flag + next-launch restore remains as backstop). Wallpaper file picker is implemented (native `Win32FileDialog`, no plugin). Still open: per-window audio mute strategy, WCAG contrast pass, and the scrcpy Windows client rebuild.
 ## 8. Acceptance test for the whole proposal
 
 A five-minute manual script, runnable on your Pixel today, that fails on current `main` and should pass after items 1–6:

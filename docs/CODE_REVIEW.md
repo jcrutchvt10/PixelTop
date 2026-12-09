@@ -212,6 +212,12 @@ Child HWNDs are separate windows; Flutter content cannot paint over them. The ap
 
 ### P1-2. Focus: the mouse hook is doing too much work
 
+> **Status, v1.1:** fixed. The `WH_MOUSE_LL` hook only records `_pendingFocusHwnd`
+> and arms a one-shot timer; `drainPendingFocus()` applies `AttachThreadInput`
+> + `SetForegroundWindow` + `SetFocus` outside the hook. (The suggested
+> re-install watchdog / "keyboard bridge active" diagnostic line remains a
+> polish item.)
+
 `win32_window_service.dart:247-276`: a global `WH_MOUSE_LL` hook calls `applyForeignFocus()` inline, which calls `AttachThreadInput` + `SetForegroundWindow` + `SetFocus`. Inside a low-level hook that is a deadlock risk (the target thread may be waiting on the hook) and a latency risk (Windows drops hooks that exceed `LowLevelHooksTimeout`, default 300 ms — silently, and then keyboard input stops working until restart).
 
 **Fix:** in the hook, only record `_pendingFocusHwnd` and `PostMessage(hostHwnd, WM_NULL, 0, 0)`; do the attach/foreground/focus on the host's message loop. Also add a re-install watchdog (if `UnhookWindowsHookEx` was never called but events stop arriving, reinstall) and a visible "keyboard bridge: active/inactive" line in diagnostics.
@@ -282,6 +288,10 @@ With N independent `scrcpy` processes, every one of them syncs the clipboard bid
 
 ### P1-10. Single big win for permissions and lifecycle: use the shell
 
+> **Status, v1.1:** done. `_autoSetupCompanion` runs `cmd notification
+> allow_listener`, `pm grant POST_NOTIFICATIONS`, `cmd deviceidle whitelist +`,
+> `am set-standby-bucket active`, then `am start-foreground-service`.
+
 Not yet exploited, all verified available on your device without root:
 
 ```powershell
@@ -302,7 +312,7 @@ You already start the service with `am start-foreground-service`; combine that w
 
 - **`SystemEncoding` for child I/O.** `scrcpy_manager.dart:124-125` and every `adb` read decode with the Windows ANSI codepage; scrcpy and adb emit UTF-8. Use `utf8.decoder` with `allowMalformed: true`. This also protects the display-ID regex from line splitting on a stray high byte.
 - **`closeWindow()` doesn't notify.** `dex_controller.dart:196` calls `scrcpy.close(id)` and returns; the dock chip disappears only when the process exit event lands (usually fine, but a hung process leaves a ghost chip).
-- **`FrostedPanel` isn't frosted.** It is a translucent `Container` with a border; `glassOpacity` is plumbed through settings but the panel ignores it. Either use `BackdropFilter(ImageFilter.blur(...))` (fine for panels, expensive for full-screen) or remove the "frosted" naming and the unused setting.
+- **`FrostedPanel` isn't frosted.** *(fixed: `BackdropFilter` blur + `glassOpacity` now reads `DesktopSettingsService.instance.glassOpacity` when not explicitly passed; reacts to the setting.)* It was a translucent `Container`; `glassOpacity` was plumbed but ignored.
 - **Contrast.** Desktop icon labels are `Colors.white` with a 3 px shadow on top of the *light* teal wallpaper (`_WallpaperPainter` uses `0xFFEAF6FA` / `0xFFB9DDE7`). Your blueprint asks for WCAG AA; measure and adapt (darken the labels on light wallpapers, or add a scrim behind the icon grid).
 - **`_DesktopIcons` "preferred" list is a hard-coded Android-version-specific package list** (`desktop_screen.dart:284-296`), including packages that do not exist on a Pixel (`com.android.messaging`, `com.android.camera2`). Prefer: most-used (from session history) + actually-installed launcher activities from the companion catalogue.
 - **Wallpaper picking is a text field for a file path** (`settings_dialog.dart:37`). Use `file_selector`/`file_picker`, plus drag-and-drop onto the desktop.
@@ -495,11 +505,15 @@ Also: your `scrcpy-server` is at v5.0.1. Check it against Android 17 *before* th
 9. [x] P0-7 hide-all for overlays.
 10. [x] P1-1 clock rebuild isolation; P1-3 Back/Home/Recents.
 11. [ ] P1-9 UI scale (density follows window).
-12. [ ] P1-10 zero-touch companion setup (allow_listener + grants + whitelist).
-13. [ ] P1-2 deferred focus + hook watchdog.
+12. [x] P1-10 zero-touch companion setup (allow_listener + grants + whitelist).
+13. [~] P1-2 deferred focus done; hook re-install watchdog + diagnostic line still open.
 
 **Month 2 - "it is a product"**
-14. [ ] P1-7/P1-8 notification and media parity (keys, icons, actions, reply, interpolation).
+14. [x] P1-7/P1-8 notification and media parity (keys, app label, ongoing,
+   group, `notification.reply`, media speed + position interpolation);
+   `frosted` opacity now applied; `notification.clear_all` ->
+   `cancelAllNotifications`. Remaining extras (notification small-icon image,
+   per-app mute) still open.
 15. [ ] P1-5 clipboard/shortcut policy; P1-4 clipboard-paste IME bridge.
 16. [x] P0-3 idempotent geometry with a single owner.
 17. [~] Signing for APK + Exe, installer, licences, single-instance guard, install/upgrade flow for the companion. Signing config and licence shipping done; keystore and installer deliberately not.

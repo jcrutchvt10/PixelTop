@@ -65,5 +65,9 @@ Audio **output** is therefore in scope and shipped. Out of scope:
 
 ## Not planned
 
-- Root-only features. The shell runs unprivileged; `adb shell` covers
-  navigation, notification grants and companion setup.
+- Root-**only** features. The shell runs unprivileged; `adb shell` covers
+  navigation, notification grants and companion setup. Nothing requires root.
+  *(An optional, default-off accelerator exists for rooted devices:
+  `AdbClient.rootFallback` retries a **failed** `wm`/`settings`/`input`/`am`
+  command as `su -c` after the unprivileged attempt, only when `su` is
+  present. Core behavior is identical without root.)*
