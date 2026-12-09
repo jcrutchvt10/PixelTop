@@ -77,6 +77,18 @@ void main() {
       settings.scrcpyBitrate = 'auto';
     });
 
+    test('per-app IME/audio overrides beat global settings', () {
+      final spec = manager.specForApp(
+        'SERIAL',
+        'com.example.app',
+        imePolicyOverride: 'local',
+        audioEnabledOverride: true,
+      );
+      expect(spec.args, contains('--display-ime-policy=local'));
+      expect(spec.args, contains('--audio-buffer=50'));
+      expect(spec.args, isNot(contains('--no-audio')));
+    });
+
     test('flex display owns geometry', () {
       final spec = manager.specForApp('SERIAL', 'com.example.app');
       expect(spec.args, contains('--flex-display'));

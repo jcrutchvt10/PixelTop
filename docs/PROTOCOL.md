@@ -49,6 +49,7 @@ socket close.
 | `apps.catalog` | `apps[]` (`package`, `label`, `icon_hash?`, `icon?` base64 PNG, …) | app/label/icon catalog, batched (12), incremental via hashes |
 | `media.state` | `package`, `title?`, `artist?`, `album?`, `playing`, `position_ms?`, `duration_ms?`, `speed?` (playback rate), `position_updated_at?` (device elapsedRealtime anchor), `artwork_base64?` | active media session; the host interpolates position from `position_ms` + `speed` between reports. `position_updated_at` is device-clock and informational; host interpolation anchors on receipt time |
 | `media.remove` | `package` | session ended |
+| `display.focus` | `package`, `display_id`, `timestamp` | latest foreground package on a display (UsageStats; display 0 = phone), sent on change |
 | `device.pong` | `nonce` | answer to `device.ping` |
 | `companion.disconnected` | — | companion is closing the socket / stopping |
 | `log` | `level`, `message` | free-form diagnostic from the companion |

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../src/app_icon_service.dart';
 import '../src/desktop_settings_service.dart';
 import '../src/dex_controller.dart';
 import '../src/app_prefs_service.dart';
@@ -683,15 +685,18 @@ class _DesktopDock extends StatelessWidget {
             const SizedBox(width: 10),
             Container(width: 1, height: 34, color: Colors.white12),
             const SizedBox(width: 10),
-            ...windows.take(4).map((window) => Padding(
+            ...windows.take(8).map((window) => Padding(
                   padding: const EdgeInsets.only(right: 4),
                   child: _WindowChip(
                     label: friendlyLabel(window.package ?? 'app'),
                     detail: window.virtualDisplayId == null ? 'Starting…' : 'Display ${window.virtualDisplayId}',
+                    iconBytes: window.package == null ? null : AppIconService.instance.getIconBytes(window.package!),
+                    focused: controller.focusedWindowId == window.id,
+                    onTap: () => controller.setFocusedWindow(window.id),
                     onClose: () => controller.closeWindow(window.id),
                   ),
                 )),
-            if (windows.length > 4) Text('+${windows.length - 4}', style: const TextStyle(color: Colors.white60)),
+            if (windows.length > 8) Text('+${windows.length - 8}', style: const TextStyle(color: Colors.white60)),
             const Spacer(),
             _NetworkStatus(controller: controller),
             const SizedBox(width: 8),
@@ -776,34 +781,66 @@ class _DockButton extends StatelessWidget {
 }
 
 class _WindowChip extends StatelessWidget {
-  const _WindowChip({required this.label, required this.detail, required this.onClose});
+  const _WindowChip({
+    required this.label,
+    required this.detail,
+    required this.onClose,
+    this.iconBytes,
+    this.onTap,
+    this.focused = false,
+  });
 
   final String label;
   final String detail;
   final VoidCallback onClose;
+  final Uint8List? iconBytes;
+  final VoidCallback? onTap;
+  final bool focused;
 
   @override
   Widget build(BuildContext context) {
     return Tooltip(
-      message: '$label\n$detail\nClick X to close',
-      child: Container(
-        height: 38,
-        constraints: const BoxConstraints(maxWidth: 150),
-        padding: const EdgeInsets.only(left: 10, right: 4),
-        decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.09), borderRadius: BorderRadius.circular(11)),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Icon(Icons.android_rounded, color: Color(0xFF7CC4FF), size: 18),
-            const SizedBox(width: 6),
-            Flexible(child: Text(label, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontSize: 12))),
-            const SizedBox(width: 3),
-            InkWell(
-              onTap: onClose,
-              borderRadius: BorderRadius.circular(9),
-              child: const Padding(padding: EdgeInsets.all(4), child: Icon(Icons.close_rounded, size: 15, color: Colors.white70)),
+      message: '$label\n$detail\nClick chip to focus, X to close',
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(11),
+          child: Container(
+            height: 38,
+            constraints: const BoxConstraints(maxWidth: 150),
+            padding: const EdgeInsets.only(left: 10, right: 4),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: focused ? 0.18 : 0.09),
+              borderRadius: BorderRadius.circular(11),
+              border: focused ? Border.all(color: const Color(0xFF7CC4FF)) : null,
             ),
-          ],
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (iconBytes != null)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: Image.memory(
+                      iconBytes!,
+                      width: 18,
+                      height: 18,
+                      errorBuilder: (_, _, _) => const Icon(Icons.android_rounded, color: Color(0xFF7CC4FF), size: 18),
+                    ),
+                  )
+                else
+                  const Icon(Icons.android_rounded, color: Color(0xFF7CC4FF), size: 18),
+                const SizedBox(width: 6),
+                Flexible(child: Text(label, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontSize: 12))),
+                const SizedBox(width: 3),
+                InkWell(
+                  onTap: onClose,
+                  borderRadius: BorderRadius.circular(9),
+                  child: const Padding(padding: EdgeInsets.all(4), child: Icon(Icons.close_rounded, size: 15, color: Colors.white70)),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

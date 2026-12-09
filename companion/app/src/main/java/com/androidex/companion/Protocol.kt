@@ -39,4 +39,13 @@ object Protocol {
             .put("android", android)
             .put("capabilities", JSONArray(CAPABILITIES))
             .also { frame -> if (!token.isNullOrBlank()) frame.put("token", token) }
+
+    /** Latest foreground package on one display (UsageStats-based). */
+    fun displayFocus(packageName: String, displayId: Int, timestamp: Long): JSONObject =
+        JSONObject()
+            .put("type", "display.focus")
+            .put("version", VERSION)
+            .put("package", packageName)
+            .put("display_id", displayId)
+            .put("timestamp", timestamp)
 }

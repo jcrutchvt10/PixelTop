@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../src/app_data_paths.dart';
+import '../src/app_prefs_service.dart';
 import '../src/desktop_settings_service.dart';
 import '../src/dex_controller.dart';
 import '../src/scrcpy_manager.dart';
@@ -32,6 +33,77 @@ const _edgeRight = 2;
 const _edgeTop = 4;
 const _edgeBottom = 8;
 
+/// Public aliases for the resize-edge bitmask (tests, snap/resize math).
+const kWindowEdgeLeft = _edgeLeft;
+const kWindowEdgeRight = _edgeRight;
+const kWindowEdgeTop = _edgeTop;
+const kWindowEdgeBottom = _edgeBottom;
+
+/// Pure logical->physical rect for an embedded card: child is inset by
+/// [_kFrameInset] left/right/bottom and [_kTitleHeight] at top, sizes are
+/// even-clamped (encoder alignment). Extracted for unit testing.
+({int x, int y, int width, int height}) physicalRectForBounds(WindowBounds bounds, double dpr) {
+  int even(int value) => value < 2 ? 2 : value & ~1;
+  final contentWidth = (bounds.width - 2 * _kFrameInset).clamp(2.0, double.infinity);
+  final contentHeight = (bounds.height - _kTitleHeight - _kFrameInset).clamp(2.0, double.infinity);
+  return (
+    x: ((bounds.x + _kFrameInset) * dpr).round(),
+    y: ((bounds.y + _kTitleHeight) * dpr).round(),
+    width: even((contentWidth * dpr).round()),
+    height: even((contentHeight * dpr).round()),
+  );
+}
+
+/// Pure resize math: apply [delta] to [start] for the dragged [edges],
+/// clamped to min size and canvas, opposite edge fixed for left/top drags.
+WindowBounds computeResizedBounds({
+  required WindowBounds start,
+  required Offset delta,
+  required int edges,
+  required Size canvas,
+}) {
+  const minW = 480.0;
+  const minH = 300.0;
+  var w = start.width;
+  var h = start.height;
+  if (edges & _edgeLeft != 0) w = start.width - delta.dx;
+  if (edges & _edgeRight != 0) w = start.width + delta.dx;
+  if (edges & _edgeTop != 0) h = start.height - delta.dy;
+  if (edges & _edgeBottom != 0) h = start.height + delta.dy;
+  w = w.clamp(minW, math.max(minW, canvas.width)).toDouble();
+  h = h.clamp(minH, math.max(minH, canvas.height)).toDouble();
+  var x = start.x;
+  var y = start.y;
+  if (edges & _edgeLeft != 0) x = start.x + start.width - w;
+  if (edges & _edgeTop != 0) y = start.y + start.height - h;
+  final maxX = math.max(0.0, canvas.width - w);
+  final maxY = math.max(0.0, canvas.height - h);
+  x = x.clamp(0.0, maxX).toDouble();
+  y = y.clamp(0.0, maxY).toDouble();
+  return start.copyWith(x: x, y: y, width: w, height: h);
+}
+
+enum WindowSnapKind { none, maximize, leftHalf, rightHalf }
+
+/// Snap target for a title-bar drag ending at [bounds] on [canvas]:
+/// top edge -> maximize, left/right edges -> half-screen.
+WindowSnapKind snapKindFor(WindowBounds bounds, Size canvas) {
+  if (bounds.maximized) return WindowSnapKind.none;
+  if (bounds.y <= 2) return WindowSnapKind.maximize;
+  if (bounds.x <= 2) return WindowSnapKind.leftHalf;
+  if (bounds.x + bounds.width >= canvas.width - 2) return WindowSnapKind.rightHalf;
+  return WindowSnapKind.none;
+}
+
+WindowBounds snappedBounds(WindowBounds bounds, Size canvas, WindowSnapKind kind) {
+  final halfW = canvas.width / 2;
+  return switch (kind) {
+    WindowSnapKind.leftHalf => bounds.copyWith(x: 0, width: halfW),
+    WindowSnapKind.rightHalf => bounds.copyWith(x: canvas.width - halfW, width: halfW),
+    _ => bounds,
+  };
+}
+
 class EmbeddedWindowLayer extends StatefulWidget {
   const EmbeddedWindowLayer({super.key, required this.controller, this.underlay, this.overlayVisible});
 
@@ -54,6 +126,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   final _embedded = <String, bool>{};
   final _hidden = <String, bool>{};
   final _zOrder = <String>[];
+  String? _lastFocusedId;
   final _searchAttempts = <String, int>{};
   final _lastPhysical = <String, _PhysicalRect>{};
   final _embedFailed = <String>{};
@@ -245,6 +318,15 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     if (hadEmbedded.difference(_hwnds.keys.toSet()).isNotEmpty) {
       changed = true;
     }
+    // Focus raised from outside the layer (dock chip click) must also raise
+    // the native child in z-order, not just move keyboard focus.
+    final focusedId = controller.focusedWindowId;
+    if (focusedId != null && focusedId != _lastFocusedId && _zOrder.contains(focusedId)) {
+      _zOrder.remove(focusedId);
+      _zOrder.add(focusedId);
+      changed = true;
+    }
+    _lastFocusedId = focusedId;
     return changed;
   }
 
@@ -343,20 +425,11 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   }
 
   _PhysicalRect _toPhysical(WindowBounds bounds, BuildContext context) {
-    final dpr = MediaQuery.devicePixelRatioOf(context);
     // After SetParent the scrcpy HWND is a child of the Flutter host, so
-    // SetWindowPos uses client-relative coordinates (the same space as this layer).
-    // The child is inset by _kFrameInset left/right/bottom (see the constant):
-    // the frame strip remains Flutter-owned and carries the resize handles.
-    int even(int value) => value < 2 ? 2 : value & ~1;
-    final contentWidth = (bounds.width - 2 * _kFrameInset).clamp(2.0, double.infinity);
-    final contentHeight = (bounds.height - _kTitleHeight - _kFrameInset).clamp(2.0, double.infinity);
-    return _PhysicalRect(
-      x: ((bounds.x + _kFrameInset) * dpr).round(),
-      y: ((bounds.y + _kTitleHeight) * dpr).round(),
-      width: even((contentWidth * dpr).round()),
-      height: even((contentHeight * dpr).round()),
-    );
+    // SetWindowPos uses client-relative coordinates (the same space as this
+    // layer). The frame strip (see _kFrameInset) stays Flutter-owned.
+    final r = physicalRectForBounds(bounds, MediaQuery.devicePixelRatioOf(context));
+    return _PhysicalRect(x: r.x, y: r.y, width: r.width, height: r.height);
   }
 
   void _moveNative(RunningWindow window, WindowBounds bounds, {bool interactive = true}) {
@@ -525,6 +598,10 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
                 onMinimize: () => _setHidden(window, true),
                 onRestore: () => _setHidden(window, false),
                 onToggleMaximize: () => _toggleMaximize(window, canvas),
+                onLaunchAnotherInstance: () {
+                  final pkg = window.package;
+                  if (pkg != null) controller.launchApp(AppEntry(package: pkg), multiInstance: true);
+                },
                 onClose: () {
                   // Default: close returns the app to the phone. Shift+click
                   // (or a per-app preference) quits it outright.
@@ -568,6 +645,7 @@ class _EmbeddedWindowCard extends StatefulWidget {
     required this.onMinimize,
     required this.onRestore,
     required this.onToggleMaximize,
+    required this.onLaunchAnotherInstance,
     required this.onClose,
     required this.onSendToPhone,
     required this.onPhoneBadge,
@@ -585,6 +663,7 @@ class _EmbeddedWindowCard extends StatefulWidget {
   final VoidCallback onMinimize;
   final VoidCallback onRestore;
   final VoidCallback onToggleMaximize;
+  final VoidCallback onLaunchAnotherInstance;
   final VoidCallback onClose;
   final VoidCallback onSendToPhone;
   final bool onPhoneBadge;
@@ -623,6 +702,67 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
     widget.onBoundsChanged(bounds);
   }
 
+  /// Title-bar drag release: snap to top (maximize) / sides (half) when the
+  /// window was dragged against a canvas edge, otherwise commit as-is.
+  void _onTitleDragEnd() {
+    if (!_bounds.maximized) {
+      final kind = snapKindFor(_bounds, widget.canvas);
+      if (kind == WindowSnapKind.maximize) {
+        widget.onToggleMaximize();
+      } else if (kind != WindowSnapKind.none) {
+        _commitBounds(snappedBounds(_bounds, widget.canvas, kind));
+      } else {
+        _commitBounds(_bounds);
+      }
+    } else {
+      _commitBounds(_bounds);
+    }
+    _dragOrigin = null;
+    _dragBounds = null;
+  }
+
+  /// Right-click title bar: per-app preferences (persisted in
+  /// AppPrefsService; launch-time ones apply to the NEXT launch).
+  Future<void> _showTitleContextMenu(Offset globalPosition) async {
+    final package = widget.window.package;
+    if (package == null) return;
+    final prefs = AppPrefsService.instance;
+    final settings = DesktopSettingsService.instance;
+    final quit = prefs.quitOnClose(package);
+    final audio = prefs.audioEnabled(package) ?? settings.audioEnabled;
+    final imeLocal = (prefs.imePolicy(package) ?? settings.imePolicy) == 'local';
+    final overlayBox = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final result = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(globalPosition & const Size(48, 48), Offset.zero & overlayBox.size),
+      items: [
+        CheckedPopupMenuItem<String>(value: 'quit', checked: quit, child: const Text('Quit app when window closes')),
+        CheckedPopupMenuItem<String>(
+            value: 'audio', checked: audio, child: const Text('Audio for this app (next launch)')),
+        CheckedPopupMenuItem<String>(
+            value: 'ime', checked: imeLocal, child: const Text('Show Android keyboard in window (next launch)')),
+        const PopupMenuDivider(),
+        const PopupMenuItem<String>(value: 'instance', child: Text('Launch another instance')),
+      ],
+    );
+    if (!mounted || result == null) return;
+    switch (result) {
+      case 'quit':
+        await prefs.setQuitOnClose(package, !quit);
+        break;
+      case 'audio':
+        await prefs.setAudioEnabled(package, !audio);
+        break;
+      case 'ime':
+        await prefs.setImePolicy(package, imeLocal ? 'hide' : 'local');
+        break;
+      case 'instance':
+        widget.onLaunchAnotherInstance();
+        return;
+    }
+    if (mounted) setState(() {});
+  }
+
   void _onResizeStart(int edges, Offset position) {
     _resizeOrigin = position;
     _resizeBounds = _bounds;
@@ -634,27 +774,7 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
     final start = _resizeBounds;
     final edges = _resizeEdges;
     if (origin == null || start == null || edges == 0) return;
-    final delta = position - origin;
-    const minW = 480.0;
-    const minH = 300.0;
-    var w = start.width;
-    var h = start.height;
-    if (edges & _edgeLeft != 0) w = start.width - delta.dx;
-    if (edges & _edgeRight != 0) w = start.width + delta.dx;
-    if (edges & _edgeTop != 0) h = start.height - delta.dy;
-    if (edges & _edgeBottom != 0) h = start.height + delta.dy;
-    w = w.clamp(minW, math.max(minW, widget.canvas.width)).toDouble();
-    h = h.clamp(minH, math.max(minH, widget.canvas.height)).toDouble();
-    var x = start.x;
-    var y = start.y;
-    // Opposite edge stays fixed when dragging left/top.
-    if (edges & _edgeLeft != 0) x = start.x + start.width - w;
-    if (edges & _edgeTop != 0) y = start.y + start.height - h;
-    final maxX = math.max(0.0, widget.canvas.width - w);
-    final maxY = math.max(0.0, widget.canvas.height - h);
-    x = x.clamp(0.0, maxX).toDouble();
-    y = y.clamp(0.0, maxY).toDouble();
-    _replaceBounds(start.copyWith(x: x, y: y, width: w, height: h));
+    _replaceBounds(computeResizedBounds(start: start, delta: position - origin, edges: edges, canvas: widget.canvas));
   }
 
   void _onResizeEnd() {
@@ -754,14 +874,11 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
                 final delta = position - origin;
                 _replaceBounds(start.copyWith(x: start.x + delta.dx, y: start.y + delta.dy));
               },
-              onDragEnd: () {
-                _commitBounds(_bounds);
-                _dragOrigin = null;
-                _dragBounds = null;
-              },
+              onDragEnd: _onTitleDragEnd,
               onMinimize: widget.onMinimize,
               onToggleMaximize: widget.onToggleMaximize,
               onClose: widget.onClose,
+              onContextMenu: _showTitleContextMenu,
               onSendToPhone: widget.window.package == null ? null : widget.onSendToPhone,
               onPhoneBadge: widget.onPhoneBadge,
             ),
@@ -825,6 +942,7 @@ class _TitleBar extends StatelessWidget {
     required this.onMinimize,
     required this.onToggleMaximize,
     required this.onClose,
+    this.onContextMenu,
     this.onSendToPhone,
     this.onPhoneBadge = false,
   });
@@ -837,6 +955,9 @@ class _TitleBar extends StatelessWidget {
   final VoidCallback onMinimize;
   final VoidCallback onToggleMaximize;
   final VoidCallback onClose;
+
+  /// Right-click menu (per-app preferences), with global position.
+  final ValueChanged<Offset>? onContextMenu;
 
   /// Moves the app's task back to the phone and closes this window.
   final VoidCallback? onSendToPhone;
@@ -851,6 +972,7 @@ class _TitleBar extends StatelessWidget {
       onPanUpdate: (details) => onDragUpdate(details.globalPosition),
       onPanEnd: (_) => onDragEnd(),
       onDoubleTap: onToggleMaximize,
+      onSecondaryTapDown: (details) => onContextMenu?.call(details.globalPosition),
       child: Container(
         height: 38,
         padding: const EdgeInsets.only(left: 12, right: 6),

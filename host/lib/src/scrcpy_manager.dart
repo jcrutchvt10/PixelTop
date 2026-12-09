@@ -16,10 +16,14 @@ class EngineLaunchSpec {
 }
 
 class RunningWindow {
-  RunningWindow({required this.id, required this.title, required this.package, required this.process, required this.startedAt});
+  RunningWindow({required this.id, required this.title, required this.package, required this.process, required this.startedAt, required this.deviceId});
   final String id;
   final String title;
   final String? package;
+  /// ADB serial this window's engine/device belongs to. Multi-device
+  /// groundwork: input/display operations must target THIS device, not
+  /// whichever device happens to be selected in the host UI.
+  final String deviceId;
   final Process process;
   final DateTime startedAt;
   int? exitCode;
@@ -119,6 +123,8 @@ class ScrcpyManager {
     bool multiInstance = false,
     int? densityOverride,
     DesktopSettingsService? settingsOverride,
+    String? imePolicyOverride,
+    bool? audioEnabledOverride,
   }) {
     if (!isValidPackage(package)) {
       throw ArgumentError.value(package, 'package', 'invalid Android package name');
@@ -140,11 +146,11 @@ class ScrcpyManager {
         // `wm size` for flex windows.
         '--flex-display',
         '--render-fit=${s.scrcpyRenderFit}',
-        '--display-ime-policy=${s.imePolicy}',
+        '--display-ime-policy=${imePolicyOverride ?? s.imePolicy}',
         '--video-codec=${s.videoCodec}',
         '--max-fps=60',
         '-b', _resolveBitrate(s, width, height),
-        if (s.audioEnabled) ...[
+        if ((audioEnabledOverride ?? s.audioEnabled)) ...[
           '--audio-buffer=50',
         ] else
           '--no-audio',
@@ -187,6 +193,8 @@ class ScrcpyManager {
     bool forceStop = false,
     bool multiInstance = false,
     int? densityOverride,
+    String? imePolicyOverride,
+    bool? audioEnabledOverride,
   }) =>
       _launch(
         specForApp(
@@ -195,6 +203,8 @@ class ScrcpyManager {
           forceStop: forceStop,
           multiInstance: multiInstance,
           densityOverride: densityOverride,
+          imePolicyOverride: imePolicyOverride,
+          audioEnabledOverride: audioEnabledOverride,
         ),
         deviceId: deviceId,
         package: package,
@@ -223,6 +233,7 @@ class ScrcpyManager {
         package: package,
         process: process,
         startedAt: DateTime.now(),
+        deviceId: deviceId,
       );
       _windows[id] = running;
       if (!completer.isCompleted) completer.complete(running);

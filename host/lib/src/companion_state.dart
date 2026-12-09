@@ -172,6 +172,11 @@ class CompanionState extends ChangeNotifier {
   final notifications = <DeviceNotification>[];
   final mediaSessions = <MediaSessionState>[];
 
+  /// Latest foreground package per Android display id, reported by the
+  /// companion (`display.focus` frames, UsageStats-based). Used instead of
+  /// scraping `dumpsys activity` when available. Display 0 = the phone.
+  final Map<int, String> displayFocus = {};
+
   bool get hasMediaSessions => mediaSessions.isNotEmpty;
   MediaSessionState? get primaryMediaSession => mediaSessions.isEmpty ? null : mediaSessions.first;
   int get notificationCount => notifications.length;
@@ -214,6 +219,14 @@ class CompanionState extends ChangeNotifier {
       case 'media.remove':
         _applyMediaRemove(message);
         break;
+      case 'display.focus':
+        final displayId = _intValue(message, 'display_id', -1);
+        final pkg = _stringValue(message, 'package');
+        if (displayId >= 0 && pkg.isNotEmpty && displayFocus[displayId] != pkg) {
+          displayFocus[displayId] = pkg;
+          notifyListeners();
+        }
+        break;
       case 'device.pong':
         break;
       case 'log':
@@ -239,6 +252,7 @@ class CompanionState extends ChangeNotifier {
   void setConnected(bool value) {
     if (connected == value) return;
     connected = value;
+    if (!value) displayFocus.clear();
     notifyListeners();
   }
 

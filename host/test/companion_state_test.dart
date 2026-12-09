@@ -82,5 +82,30 @@ void main() {
       state.updateFromMessage({'type': 'media.remove', 'package': 'com.spotify.music'});
       expect(state.hasMediaSessions, isFalse);
     });
+
+    test('tracks display.focus per display and clears on disconnect', () {
+      final state = CompanionState();
+      state.updateFromMessage({
+        'type': 'display.focus',
+        'package': 'com.example.chat',
+        'display_id': 17,
+        'timestamp': 1735689600000,
+      });
+      state.updateFromMessage({
+        'type': 'display.focus',
+        'package': 'com.google.android.apps.nexuslauncher',
+        'display_id': 0,
+        'timestamp': 1735689600001,
+      });
+      expect(state.displayFocus[17], 'com.example.chat');
+      expect(state.displayFocus[0], contains('nexuslauncher'));
+
+      state.updateFromMessage({'type': 'display.focus', 'package': 'com.example.other', 'display_id': 17});
+      expect(state.displayFocus[17], 'com.example.other');
+
+      state.setConnected(true);
+      state.setConnected(false);
+      expect(state.displayFocus, isEmpty);
+    });
   });
 }

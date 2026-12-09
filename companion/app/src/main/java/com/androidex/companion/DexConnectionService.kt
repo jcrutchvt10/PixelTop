@@ -32,6 +32,7 @@ class DexConnectionService : Service() {
     private lateinit var stateReporter: DeviceStateReporter
     private lateinit var mediaBridge: MediaBridge
     private lateinit var appCatalogBridge: AppCatalogBridge
+    private lateinit var displayFocusReporter: DisplayFocusReporter
 
     private val watchdog = object : Runnable {
         override fun run() {
@@ -57,6 +58,7 @@ class DexConnectionService : Service() {
         stateReporter = DeviceStateReporter(this, this::sendJson)
         mediaBridge = MediaBridge(this, this::sendJson)
         appCatalogBridge = AppCatalogBridge(this, this::sendJson)
+        displayFocusReporter = DisplayFocusReporter(this, this::sendJson)
         ensureChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
     }
@@ -68,6 +70,7 @@ class DexConnectionService : Service() {
             stateReporter.stop()
             mediaBridge.stop()
             appCatalogBridge.stop()
+            displayFocusReporter.stop()
             sendJson(JSONObject().put("type", "companion.disconnected"))
             socket?.close(1000, "host requested stop")
             socket = null
@@ -77,6 +80,7 @@ class DexConnectionService : Service() {
         if (running.compareAndSet(false, true)) {
             stateReporter.start()
             mediaBridge.start()
+            displayFocusReporter.start()
             connect()
             watchdogHandler.removeCallbacks(watchdog)
             watchdogHandler.postDelayed(watchdog, 15_000L)
@@ -90,6 +94,7 @@ class DexConnectionService : Service() {
         if (::stateReporter.isInitialized) stateReporter.stop()
         if (::mediaBridge.isInitialized) mediaBridge.stop()
         if (::appCatalogBridge.isInitialized) appCatalogBridge.stop()
+        if (::displayFocusReporter.isInitialized) displayFocusReporter.stop()
         sendJson(JSONObject().put("type", "companion.disconnected"))
         socket?.close(1000, "service destroyed")
         socket = null

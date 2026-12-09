@@ -302,6 +302,19 @@
       "optional": {}
     },
     {
+      "fixture": "display.focus.json",
+      "type": "display.focus",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "version": "int",
+        "package": "string",
+        "display_id": "int",
+        "timestamp": "int"
+      },
+      "optional": {}
+    },
+    {
       "fixture": "log.json",
       "type": "log",
       "direction": "companion-to-host",

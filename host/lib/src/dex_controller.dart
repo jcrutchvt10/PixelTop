@@ -502,6 +502,15 @@ class DexController extends ChangeNotifier {
   /// Which displays an app's tasks currently live on (0 = the phone's own
   /// screen). Empty when unknown.
   Future<Set<int>> appDisplays(String package) async {
+    // Companion-reported foreground map first (UsageStats, per display):
+    // cheap and stable. Falls through to dumpsys scraping when the package
+    // is not currently focused anywhere (background tasks have no focus
+    // frame, but dumpsys still knows which display their task sits on).
+    final focusMap = companion.displayFocus;
+    if (focusMap.isNotEmpty) {
+      final focused = focusMap.entries.where((e) => e.value == package).map((e) => e.key).toSet();
+      if (focused.isNotEmpty) return focused;
+    }
     final device = selected?.device;
     if (device == null) return const {};
     try {
@@ -549,7 +558,7 @@ class DexController extends ChangeNotifier {
 
   /// Move an app's task to the phone's own display and close its window.
   Future<void> sendToPhone(RunningWindow window) async {
-    final device = selected?.device;
+    final device = _deviceById(window.deviceId)?.device;
     final package = window.package;
     if (device == null || package == null) return;
     if (!ScrcpyManager.isValidPackage(package)) return;
@@ -575,14 +584,18 @@ class DexController extends ChangeNotifier {
   /// Quit an app outright (force-stop) and close its windows. Explicit action
   /// only: the default close returns the app to the phone.
   Future<void> quitApp(String package) async {
-    final device = selected?.device;
-    for (final window in openWindows.where((w) => w.package == package).toList()) {
+    if (!ScrcpyManager.isValidPackage(package)) return;
+    final targets = openWindows.where((w) => w.package == package).toList();
+    final deviceIds = <String>{for (final w in targets) w.deviceId};
+    for (final window in targets) {
       closeWindow(window.id);
     }
-    if (device == null) return;
-    if (!ScrcpyManager.isValidPackage(package)) return;
     await _guard(() async {
-      await adb.shellOrRoot(device.id, 'am force-stop $package');
+      for (final id in deviceIds) {
+        final device = _deviceById(id)?.device;
+        if (device == null) continue;
+        await adb.shellOrRoot(device.id, 'am force-stop $package');
+      }
       statusMessage = '$package quit.';
     });
   }
@@ -608,6 +621,8 @@ class DexController extends ChangeNotifier {
         forceStop: forceStop,
         multiInstance: multiInstance,
         densityOverride: effectiveDisplayDensity,
+        imePolicyOverride: AppPrefsService.instance.imePolicy(package),
+        audioEnabledOverride: AppPrefsService.instance.audioEnabled(package),
       );
       _saveSession();
       unawaited(refreshAppLocation(package));
@@ -625,13 +640,24 @@ class DexController extends ChangeNotifier {
   /// Dock navigation for the focused window's virtual display. Key events are
   /// injected per display (`input -d N`), so they never touch the phone's own
   /// foreground app.
+  DeviceModel? _deviceById(String? id) {
+    if (id == null) return selected;
+    for (final d in devices) {
+      if (d.device.id == id) return d;
+    }
+    return selected;
+  }
+
   Future<void> sendNavKey(int keycode) async {
-    final device = selected?.device;
     final window = focusedWindow;
     final displayId = window?.virtualDisplayId;
-    if (device == null || displayId == null) return;
+    if (displayId == null) return;
+    // Target the window's OWN device (multi-device groundwork), not
+    // whichever device is currently selected in the UI.
+    final device = _deviceById(window?.deviceId);
+    if (device == null) return;
     await _guard(() async {
-      await adb.shellOrRoot(device.id, 'input -d $displayId keyevent $keycode');
+      await adb.shellOrRoot(device.device.id, 'input -d $displayId keyevent $keycode');
     });
   }
 
@@ -852,6 +878,7 @@ class DexController extends ChangeNotifier {
     final commands = [
       'cmd notification allow_listener com.androidex.companion/.DexNotificationListenerService',
       'pm grant com.androidex.companion android.permission.POST_NOTIFICATIONS',
+      'pm grant com.androidex.companion android.permission.PACKAGE_USAGE_STATS',
       'cmd deviceidle whitelist +com.androidex.companion',
       'am set-standby-bucket com.androidex.companion active',
     ];

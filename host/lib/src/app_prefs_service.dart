@@ -50,6 +50,23 @@ class AppPrefsService {
 
   bool quitOnClose(String package) => _prefs[package]?['quit_on_close'] == true;
 
+  /// Per-app IME policy override ('hide'/'local'/'fallback'), or null to
+  /// inherit the global setting. Stored empty string = cleared/inherit.
+  String? imePolicy(String package) {
+    final v = _prefs[package]?['ime'] as String?;
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  /// Per-app audio override, or null to inherit the global setting.
+  bool? audioEnabled(String package) {
+    final v = _prefs[package]?['audio'];
+    return v is bool ? v : null;
+  }
+
+  Future<void> setImePolicy(String package, String? value) => _update(package, 'ime', value ?? '');
+
+  Future<void> setAudioEnabled(String package, bool? value) => _update(package, 'audio', value ?? '');
+
   Future<void> setLaunchMode(String package, String mode) => _update(package, 'launch', mode);
 
   Future<void> setQuitOnClose(String package, bool value) => _update(package, 'quit_on_close', value);
