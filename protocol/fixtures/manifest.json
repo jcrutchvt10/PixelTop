@@ -84,9 +84,53 @@
       "required": {
         "type": "string",
         "known_icon_packages": "string[]",
-        "known_icon_hashes": "string[]"
+        "known_icon_hashes": "object"
       },
       "optional": {}
+    },
+    {
+      "fixture": "media.play.json",
+      "type": "media.play",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string"
+      },
+      "optional": {
+        "package": "string"
+      }
+    },
+    {
+      "fixture": "media.pause.json",
+      "type": "media.pause",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string"
+      },
+      "optional": {
+        "package": "string"
+      }
+    },
+    {
+      "fixture": "media.next.json",
+      "type": "media.next",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string"
+      },
+      "optional": {
+        "package": "string"
+      }
+    },
+    {
+      "fixture": "media.prev.json",
+      "type": "media.prev",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string"
+      },
+      "optional": {
+        "package": "string"
+      }
     },
     {
       "fixture": "media.playpause.json",
@@ -120,6 +164,26 @@
       }
     },
     {
+      "fixture": "media.remove.json",
+      "type": "media.remove",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "package": "string"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "apps.catalog.json",
+      "type": "apps.catalog",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "apps": "object[]"
+      },
+      "optional": {}
+    },
+    {
       "fixture": "notification.json",
       "type": "notification",
       "direction": "companion-to-host",
@@ -142,12 +206,31 @@
       }
     },
     {
+      "fixture": "notification.clear_all.json",
+      "type": "notification.clear_all",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string"
+      },
+      "optional": {}
+    },
+    {
       "fixture": "notification.reply.json",
       "type": "notification.reply",
       "direction": "host-to-companion",
       "required": {
         "type": "string",
         "key": "string",
+        "text": "string"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "clipboard.set.json",
+      "type": "clipboard.set",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string",
         "text": "string"
       },
       "optional": {}
@@ -160,11 +243,23 @@
         "type": "string",
         "percentage": "int",
         "charging": "bool",
-        "plugged": "string",
+        "plugged": "int",
         "battery_saver": "bool",
         "states": "object"
       },
       "optional": {}
+    },
+    {
+      "fixture": "battery_update.json",
+      "type": "battery_update",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "battery": "object"
+      },
+      "optional": {
+        "states": "object"
+      }
     },
     {
       "fixture": "companion.permissions.json",
@@ -176,6 +271,33 @@
         "message": "string",
         "timestamp": "int",
         "data": "object"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "listener.connected.json",
+      "type": "listener.connected",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "listener.disconnected.json",
+      "type": "listener.disconnected",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string"
+      },
+      "optional": {}
+    },
+    {
+      "fixture": "companion.disconnected.json",
+      "type": "companion.disconnected",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string"
       },
       "optional": {}
     },

@@ -1,0 +1,16 @@
+{
+  "type": "battery_update",
+  "battery": {
+    "percentage": 76,
+    "charging": true,
+    "plugged": 2,
+    "voltage": 4.2,
+    "temperature": 31.5,
+    "current_ma": -350,
+    "health": "Good",
+    "technology": "Li-ion",
+    "plug_type": "USB",
+    "battery_saver": false
+  },
+  "states": { "wifi": true, "wifi_name": "home", "bluetooth": false, "bluetooth_name": "", "mobile_data": false, "airplane_mode": false, "mute": false, "rotation_lock": false, "location": true }
+}

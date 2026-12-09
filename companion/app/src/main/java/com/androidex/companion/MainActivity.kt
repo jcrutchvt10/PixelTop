@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -38,6 +39,15 @@ class MainActivity : AppCompatActivity() {
         val stopButton = Button(this).apply { text = getString(R.string.action_stop_bridge) }
         val grantButton = Button(this).apply { text = getString(R.string.action_grant_notification_access) }
         val autoStartButton = Button(this).apply { text = getString(R.string.action_toggle_auto_start) }
+        val hostUrlField = EditText(this).apply {
+            hint = "Host URL (ws://127.0.0.1:18765)"
+            setText(CompanionPrefs.hostUrl(this@MainActivity))
+        }
+        val tokenField = EditText(this).apply {
+            hint = "Auth token (must match host; blank = off)"
+            setText(CompanionPrefs.authToken(this@MainActivity))
+        }
+        val saveButton = Button(this).apply { text = "Save connection settings" }
 
         startButton.setOnClickListener { DexConnectionService.start(this); refreshStatus() }
         stopButton.setOnClickListener { DexConnectionService.stop(this); refreshStatus() }
@@ -48,6 +58,14 @@ class MainActivity : AppCompatActivity() {
             CompanionPrefs.setAutoStart(this, !CompanionPrefs.autoStart(this))
             refreshStatus()
         }
+        saveButton.setOnClickListener {
+            CompanionPrefs.setHostUrl(this, hostUrlField.text.toString().trim().ifBlank { CompanionPrefs.DEFAULT_HOST_URL })
+            CompanionPrefs.setAuthToken(this, tokenField.text.toString())
+            // Reconnect so the new URL/token take effect immediately.
+            DexConnectionService.stop(this)
+            DexConnectionService.start(this)
+            refreshStatus()
+        }
 
         root.addView(title)
         root.addView(subtitle)
@@ -56,6 +74,9 @@ class MainActivity : AppCompatActivity() {
         root.addView(stopButton)
         root.addView(grantButton)
         root.addView(autoStartButton)
+        root.addView(hostUrlField)
+        root.addView(tokenField)
+        root.addView(saveButton)
         setContentView(root)
 
         if (CompanionPrefs.autoStart(this)) {

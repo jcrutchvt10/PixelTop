@@ -41,6 +41,15 @@ class DexNotificationListenerService : NotificationListenerService() {
         sendNotification(sbn, removed = true)
     }
 
+    /** Clear every notification on the device (`NotificationListenerService.cancelAllNotifications`). */
+    fun clearAll() {
+        try {
+            cancelAllNotifications()
+        } catch (e: Exception) {
+            Log.w(tag, "cancelAllNotifications failed: ${e.message}")
+        }
+    }
+
     /** Reply to a notification on behalf of the user, as the system reply UI would. */
     fun reply(key: String, text: String): Boolean {
         val entry = replyActions[key] ?: run {
@@ -109,6 +118,7 @@ class DexNotificationListenerService : NotificationListenerService() {
             .put("removed", removed)
             .put("is_ongoing", isOngoing)
             .put("category", notification.category ?: JSONObject.NULL)
+            .also { if (sbn.groupKey != null) it.put("group", sbn.groupKey) }
             .put("replyable", replyAction != null)
         val appLabel = appLabelFor(sbn.packageName)
         if (appLabel != null) {
@@ -141,6 +151,8 @@ class DexNotificationListenerService : NotificationListenerService() {
         private var instance: DexNotificationListenerService? = null
 
         fun reply(key: String, text: String): Boolean = instance?.reply(key, text) ?: false
+
+        fun clearAllNotifications() { instance?.clearAll() }
     }
 
     override fun onCreate() {

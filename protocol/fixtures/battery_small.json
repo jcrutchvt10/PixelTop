@@ -2,7 +2,7 @@
   "type": "battery_small",
   "percentage": 76,
   "charging": false,
-  "plugged": "unplugged",
+  "plugged": 0,
   "battery_saver": false,
   "states": {
     "wifi": true,

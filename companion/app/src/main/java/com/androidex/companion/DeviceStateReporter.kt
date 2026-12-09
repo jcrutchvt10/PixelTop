@@ -79,6 +79,7 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
     }
 
     fun sendAll() {
+        sendBatterySmall()
         sendBatteryUpdate()
         sendVolumeUpdate()
         sendPermissions()

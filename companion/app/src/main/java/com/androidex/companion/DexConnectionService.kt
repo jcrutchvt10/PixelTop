@@ -4,6 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -37,6 +39,7 @@ class DexConnectionService : Service() {
             val last = lastPongAt.get()
             if (last > 0L && System.currentTimeMillis() - last > 45_000L) {
                 Log.w(tag, "companion watchdog: no pong/frame for 45s, reconnecting")
+                sendLog("warn", "watchdog: no pong/frame for 45s, reconnecting")
                 socket?.cancel()
                 socket = null
                 scheduleReconnect()
@@ -65,7 +68,9 @@ class DexConnectionService : Service() {
             stateReporter.stop()
             mediaBridge.stop()
             appCatalogBridge.stop()
+            sendJson(JSONObject().put("type", "companion.disconnected"))
             socket?.close(1000, "host requested stop")
+            socket = null
             stopSelf()
             return START_NOT_STICKY
         }
@@ -85,6 +90,7 @@ class DexConnectionService : Service() {
         if (::stateReporter.isInitialized) stateReporter.stop()
         if (::mediaBridge.isInitialized) mediaBridge.stop()
         if (::appCatalogBridge.isInitialized) appCatalogBridge.stop()
+        sendJson(JSONObject().put("type", "companion.disconnected"))
         socket?.close(1000, "service destroyed")
         socket = null
         if (instance === this) {
@@ -186,6 +192,8 @@ class DexConnectionService : Service() {
                 sendJson(JSONObject().put("type", "device.pong").put("nonce", message.optString("nonce")))
             }
             "volume.set" -> handleVolumeSet(message)
+            "clipboard.set" -> handleClipboardSet(message)
+            "notification.clear_all" -> DexNotificationListenerService.clearAllNotifications()
             "notification.reply" -> {
                 val ok = DexNotificationListenerService.reply(
                     message.optString("key"),
@@ -193,6 +201,7 @@ class DexConnectionService : Service() {
                 )
                 if (!ok) {
                     Log.w(tag, "notification.reply could not be delivered")
+                    sendLog("warn", "notification.reply could not be delivered")
                 }
             }
             "apps.request_catalog" -> {
@@ -223,6 +232,18 @@ class DexConnectionService : Service() {
         }
     }
 
+    private fun handleClipboardSet(message: JSONObject) {
+        val text = message.optString("text")
+        if (text.isEmpty()) {
+            Log.w(tag, "clipboard.set ignored: empty text")
+            sendLog("warn", "clipboard.set ignored: empty text")
+            return
+        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Android Desktop", text))
+        Log.i(tag, "clipboard.set: ${text.length} chars")
+    }
+
     private fun handleVolumeSet(message: JSONObject) {
         val stream = message.optInt("stream", -1)
         val index = message.optInt("index", -1)
@@ -230,12 +251,17 @@ class DexConnectionService : Service() {
         val max = audio.getStreamMaxVolume(stream)
         if (stream < 0 || max <= 0) {
             Log.w(tag, "volume.set ignored: invalid stream $stream")
+            sendLog("warn", "volume.set ignored: invalid stream $stream")
             return
         }
         audio.setStreamVolume(stream, index.coerceIn(0, max), 0)
         Log.i(tag, "stream $stream volume set to ${index.coerceIn(0, max)}/$max")
         stateReporter.sendAll()
     }
+
+    /** Emit a `log` frame (free-form diagnostic) to the host. */
+    fun sendLog(level: String, message: String): Boolean =
+        sendJson(JSONObject().put("type", "log").put("level", level).put("message", message))
 
     fun sendJson(payload: JSONObject): Boolean {
         val current = socket
