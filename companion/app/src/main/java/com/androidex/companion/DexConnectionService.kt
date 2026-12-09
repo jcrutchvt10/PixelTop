@@ -29,6 +29,12 @@ class DexConnectionService : Service() {
     private var backoffMillis = 1000L
     private val lastPongAt = AtomicLong(0L)
     private val watchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val reconnectHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val reconnectRunnable = Runnable {
+        if (!running.get()) return@Runnable
+        if (socket != null) return@Runnable // already connecting/connected
+        connect()
+    }
     private lateinit var stateReporter: DeviceStateReporter
     private lateinit var mediaBridge: MediaBridge
     private lateinit var appCatalogBridge: AppCatalogBridge
@@ -136,6 +142,10 @@ class DexConnectionService : Service() {
             .build()
 
     private fun connect() {
+        // Never stack sockets: a second live socket makes the host supersede
+        // the first, whose onClosed would schedule yet another connect —
+        // a self-sustaining reconnect loop (flapping offline indicator).
+        if (socket != null) return
         val url = CompanionPrefs.hostUrl(this)
         Log.i(tag, "connecting to $url")
         val client = OkHttpClient.Builder()
@@ -150,13 +160,19 @@ class DexConnectionService : Service() {
         if (!running.get()) return
         val delay = backoffMillis
         backoffMillis = (backoffMillis * 2).coerceAtMost(30_000L)
-        android.os.Handler(mainLooper).postDelayed({
-            if (running.get()) connect()
-        }, delay)
+        // Coalesce: one pending reconnect at a time. removeCallbacks only
+        // matches callbacks posted through the same Handler instance, so
+        // this must reuse reconnectHandler (not a fresh Handler per call).
+        reconnectHandler.removeCallbacks(reconnectRunnable)
+        reconnectHandler.postDelayed(reconnectRunnable, delay)
     }
 
     private inner class BridgeListener(private val url: String) : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (socket !== webSocket) {
+                webSocket.close(1000, "superseded locally")
+                return
+            }
             backoffMillis = 1000L
             lastPongAt.set(System.currentTimeMillis())
             Log.i(tag, "connected to $url")
@@ -176,11 +192,15 @@ class DexConnectionService : Service() {
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             Log.i(tag, "closed: $code $reason")
+            if (socket !== webSocket) return // stale socket; current one unaffected
+            socket = null
             scheduleReconnect()
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             Log.w(tag, "connection failed: ${t.message}")
+            if (socket !== webSocket) return // stale socket; current one unaffected
+            socket = null
             scheduleReconnect()
         }
     }
