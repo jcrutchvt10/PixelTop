@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../src/adb_client.dart';
 import '../src/app_data_paths.dart';
 import '../src/app_icon_service.dart';
+import '../src/apk_manifest_probe.dart';
 import '../src/app_prefs_service.dart';
 import '../src/companion_link.dart';
 import '../src/companion_server.dart';
@@ -637,13 +638,38 @@ class DexController extends ChangeNotifier {
     return s.resolvedDensity(deviceDensity: selected?.displayDensity, vdWidthPx: s.displayWidth);
   }
 
-  /// Single-shot portrait-lock probe from the running activity record
-  /// (`pm dump` does not reliably include screenOrientation). Only
-  /// positive results are cached: a miss usually means "not running yet".
+  /// Portrait-lock probe from the APK manifest (static
+  /// android:screenOrientation of the launcher activity). dumpsys and
+  /// pm dump only report the *effective* orientation of a running
+  /// record, which follows the current display: a FULL_USER app on the
+  /// portrait phone display reads PORTRAIT there, which made the
+  /// portrait-VD decision self-confirming. The manifest is static.
   Future<bool> _queryPortraitLocked(String deviceId, String package) async {
     try {
-      final dump = await adb.shell(deviceId, 'dumpsys activity activities');
-      return VirtualDisplayPolicy.isPortraitLockedOrientation(dump, package: package);
+      final adbExe = adb.adbPath;
+      if (adbExe == null) return false;
+      final pathOut = await adb.shell(deviceId, 'pm path $package');
+      String? apkPath;
+      for (final line in pathOut.split('\n')) {
+        final t = line.trim();
+        if (t.startsWith('package:')) {
+          apkPath = t.substring(8);
+          break;
+        }
+      }
+      if (apkPath == null || apkPath.isEmpty) return false;
+      final tmp = File(
+          '${Directory.systemTemp.path}/androidex_probe_${DateTime.now().microsecondsSinceEpoch}.apk');
+      try {
+        final r = await Process.run(adbExe, ['-s', deviceId, 'pull', apkPath, tmp.path]);
+        if (r.exitCode != 0 || !await tmp.exists()) return false;
+        final bytes = await tmp.readAsBytes();
+        return parseApkManifestOrientation(bytes).portraitLocked;
+      } finally {
+        try {
+          await tmp.delete();
+        } catch (_) {}
+      }
     } catch (_) {
       return false;
     }
@@ -651,28 +677,23 @@ class DexController extends ChangeNotifier {
 
   Future<bool> isPortraitLockedPackage(String deviceId, String package) async {
     final key = '$deviceId|$package';
-    if (_portraitLockedCache[key] == true) return true;
+    final cached = _portraitLockedCache[key];
+    if (cached != null) return cached;
     final locked = await _queryPortraitLocked(deviceId, package);
-    if (locked) _portraitLockedCache[key] = true;
+    _portraitLockedCache[key] = locked;
     return locked;
   }
 
-  /// After the app has started on its VD, watch its activity record for a
-  /// portrait request and flag the window; the layer then re-commits at a
-  /// portrait size (one orientation-change resize).
+  /// Flag the window portrait-locked from the manifest probe; the layer
+  /// then re-commits at a portrait size (one resize). One-shot: the
+  /// manifest answer is static and cached per device+package.
   Future<void> probePortraitLockedAfterStart(RunningWindow window) async {
     final pkg = window.package;
     if (pkg == null || window.portraitLocked) return;
-    for (var i = 0; i < 8; i++) {
-      if (window.portraitLocked) return;
-      final locked = await _queryPortraitLocked(window.deviceId, pkg);
-      if (locked) {
-        _portraitLockedCache['${window.deviceId}|$pkg'] = true;
-        window.portraitLocked = true;
-        notifyListeners();
-        return;
-      }
-      await Future.delayed(const Duration(seconds: 1));
+    final locked = await isPortraitLockedPackage(window.deviceId, pkg);
+    if (locked) {
+      window.portraitLocked = true;
+      notifyListeners();
     }
   }
 

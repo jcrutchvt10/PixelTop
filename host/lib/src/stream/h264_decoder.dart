@@ -8,6 +8,8 @@ library;
 import 'dart:ffi';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart' as ffi;
+
 // --- FFI typedefs (libavcodec / libavutil, FFmpeg 7.x ABI) ---
 
 typedef _AvcodecFindDecoderNative = Pointer<Void> Function(Int32 id);
@@ -44,8 +46,41 @@ typedef _AvFrameUnref = void Function(Pointer<Void> frame);
 typedef _AvcodecFlushBuffersNative = Void Function(Pointer<Void> ctx);
 typedef _AvcodecFlushBuffers = void Function(Pointer<Void> ctx);
 
+typedef _AvcodecFreeContextNative = Void Function(Pointer<Pointer<Void>> ctx);
+typedef _AvcodecFreeContext = void Function(Pointer<Pointer<Void>> ctx);
+
+typedef _AvHwdeviceCtxCreateNative = Int32 Function(
+    Pointer<Pointer<Void>> deviceCtx, Int32 type, Pointer<Char> device, Pointer<Void> options, Int32 flags);
+typedef _AvHwdeviceCtxCreate = int Function(
+    Pointer<Pointer<Void>> deviceCtx, int type, Pointer<Char> device, Pointer<Void> options, int flags);
+
+typedef _AvBufferRefNative = Pointer<Void> Function(Pointer<Void> buf);
+typedef _AvBufferRef = Pointer<Void> Function(Pointer<Void> buf);
+
+typedef _AvBufferUnrefNative = Void Function(Pointer<Pointer<Void>> buf);
+typedef _AvBufferUnref = void Function(Pointer<Pointer<Void>> buf);
+
+typedef _AvHwframeTransferDataNative = Int32 Function(Pointer<Void> dst, Pointer<Void> src, Int32 flags);
+typedef _AvHwframeTransferData = int Function(Pointer<Void> dst, Pointer<Void> src, int flags);
+
+typedef _CreateDxgiFactory1Native = Int32 Function(Pointer<Void> riid, Pointer<Pointer<Void>> factory);
+typedef _CreateDxgiFactory1 = int Function(Pointer<Void> riid, Pointer<Pointer<Void>> factory);
+typedef _DxgiEnumAdapters1Native = Int32 Function(Pointer<Void> self, Uint32 adapter, Pointer<Pointer<Void>> outAdapter);
+typedef _DxgiEnumAdapters1 = int Function(Pointer<Void> self, int adapter, Pointer<Pointer<Void>> outAdapter);
+typedef _DxgiGetDesc1Native = Int32 Function(Pointer<Void> self, Pointer<Void> desc);
+typedef _DxgiGetDesc1 = int Function(Pointer<Void> self, Pointer<Void> desc);
+typedef _DxgiReleaseNative = Uint32 Function(Pointer<Void> self);
+typedef _DxgiRelease = int Function(Pointer<Void> self);
+
 const int _kCodecIdH264 = 27;
 const int _kPixFmtNv12 = 23;
+const int _kHwDeviceTypeD3d11va = 7;
+const int _kVendorIdNvidia = 0x10DE;
+// AVCodecContext.hw_device_ctx byte offset in avcodec-63 (FFmpeg 8.0),
+// determined empirically against the bundled DLL by brute-force probe:
+// writing the D3D11VA device ref at offset 560 is the only offset that
+// makes the H.264 decoder emit AV_PIX_FMT_D3D11VA_VLD frames.
+const int _kCodecCtxHwDeviceCtxOffset = 560;
 // AV_PIX_FMT_YUV420P == 0
 
 /// Convert YUV420P planes to RGBA (BT.601 limited range, integer math).
@@ -99,6 +134,13 @@ Uint8List yuv420ToRgba({
 }
 
 int _clamp8(int v) => v < 0 ? 0 : (v > 255 ? 255 : v);
+
+void _unrefBuffer(_AvBufferUnref unref, Pointer<Void> ref) {
+  final holder = ffi.calloc<Pointer<Void>>();
+  holder.value = ref;
+  unref(holder);
+  ffi.calloc.free(holder);
+}
 
 /// De-interleave NV12 chroma into separate U/V planes (for [yuv420ToRgba]).
 ({Uint8List u, Uint8List v}) deinterleaveNv12(Uint8List uv, int uvStride, int width, int height) {
@@ -155,8 +197,19 @@ class YuvFrame {
 }
 
 class H264Decoder {
-  H264Decoder._(this._ctx, this._pkt, this._frame, this._sendPacket, this._receiveFrame,
-      this._packetUnref, this._newPacket, this._frameUnref, this._flushBuffers);
+  H264Decoder._(
+    this._ctx,
+    this._pkt,
+    this._frame,
+    this._sendPacket,
+    this._receiveFrame,
+    this._packetUnref,
+    this._newPacket,
+    this._frameUnref,
+    this._flushBuffers,
+    this._hwFrame,
+    this._hwTransfer,
+  );
 
   final Pointer<Void> _ctx;
   final Pointer<Void> _pkt;
@@ -167,6 +220,137 @@ class H264Decoder {
   final _AvNewPacket _newPacket;
   final _AvFrameUnref _frameUnref;
   final _AvcodecFlushBuffers _flushBuffers;
+
+  /// Transfer frame + av_hwframe_transfer_data when D3D11VA hw decode
+  /// is active; both null on the software path.
+  final Pointer<Void>? _hwFrame;
+  final _AvHwframeTransferData? _hwTransfer;
+
+  /// Find the DXGI adapter index whose VendorId is NVIDIA (0x10DE), or
+  /// null. FFmpeg's D3D11VA device string is this same DXGI index, so
+  /// the result passes straight to av_hwdevice_ctx_create. (An earlier
+  /// av_log callback approach never fired from Dart: listener
+  /// callbacks are not delivered while the isolate is blocked inside
+  /// the synchronous FFI create call.)
+  static int? _findNvidiaAdapterIndex() {
+    Pointer<Uint8>? iid;
+    Pointer<Pointer<Void>>? factorySlot;
+    Pointer<Void>? factory;
+    Pointer<Void>? adapterSlotMem;
+    Pointer<Uint8>? desc;
+    try {
+      final dxgi = DynamicLibrary.open('dxgi.dll');
+      final createFactory =
+          dxgi.lookupFunction<_CreateDxgiFactory1Native, _CreateDxgiFactory1>('CreateDXGIFactory');
+      iid = ffi.calloc<Uint8>(16);
+      final iidv = iid;
+      void put32(int off, int v) {
+        iidv[off] = v & 0xFF;
+        iidv[off + 1] = (v >> 8) & 0xFF;
+        iidv[off + 2] = (v >> 16) & 0xFF;
+        iidv[off + 3] = (v >> 24) & 0xFF;
+      }
+
+      void put16(int off, int v) {
+        iidv[off] = v & 0xFF;
+        iidv[off + 1] = (v >> 8) & 0xFF;
+      }
+
+      // IID_IDXGIFactory = {7B7166EC-21C7-44AE-B21A-C9AE321AE369}
+      // (IDXGIFactory1's EnumAdapters1 enumerates in the same order.)
+      put32(0, 0x7B7166EC);
+      put16(4, 0x21C7);
+      put16(6, 0x44AE);
+      const d4 = [0xB2, 0x1A, 0xC9, 0xAE, 0x32, 0x1A, 0xE3, 0x69];
+      for (var i = 0; i < 8; i++) {
+        iidv[8 + i] = d4[i];
+      }
+      factorySlot = ffi.calloc<Pointer<Void>>();
+      final crc = createFactory(iidv.cast<Void>(), factorySlot);
+      if (crc < 0) return null;
+      factory = factorySlot.value;
+      if (factory.address == 0) return null;
+
+      Pointer<Void> vfunc(Pointer<Void> obj, int slot) => Pointer<Pointer<Void>>.fromAddress(
+              obj.cast<Pointer<Pointer<Void>>>().value.address + slot * sizeOf<Pointer<Void>>())
+          .value;
+      void releaseObj(Pointer<Void> obj) {
+        try {
+          vfunc(obj, 2).cast<NativeFunction<_DxgiReleaseNative>>().asFunction<_DxgiRelease>()(obj);
+        } catch (_) {}
+      }
+
+      final enumAdapters = vfunc(factory, 7)
+          .cast<NativeFunction<_DxgiEnumAdapters1Native>>()
+          .asFunction<_DxgiEnumAdapters1>();
+      final adapterSlot = ffi.calloc<Pointer<Void>>();
+      adapterSlotMem = adapterSlot.cast<Void>();
+      desc = ffi.calloc<Uint8>(512);
+      int? found;
+      for (var i = 0; i < 16; i++) {
+        final erc = enumAdapters(factory, i, adapterSlot);
+        if (erc < 0) break;
+        final adapter = adapterSlot.value;
+        if (adapter.address == 0) break;
+        final getDesc1 = vfunc(adapter, 8)
+            .cast<NativeFunction<_DxgiGetDesc1Native>>()
+            .asFunction<_DxgiGetDesc1>();
+        if (getDesc1(adapter, desc.cast<Void>()) >= 0) {
+          // DXGI_ADAPTER_DESC: WCHAR Description[128], then VendorId.
+          final vendorId = Pointer<Uint32>.fromAddress(desc.address + 256).value;
+          if (vendorId == _kVendorIdNvidia) found = i;
+        }
+        releaseObj(adapter);
+        if (found != null) break;
+      }
+      return found;
+    } catch (_) {
+      return null;
+    } finally {
+      if (factory != null && factory.address != 0) {
+        try {
+          Pointer<Pointer<Void>>.fromAddress(
+                  factory.cast<Pointer<Pointer<Void>>>().value.address + 2 * sizeOf<Pointer<Void>>())
+              .value
+              .cast<NativeFunction<_DxgiReleaseNative>>()
+              .asFunction<_DxgiRelease>()(factory);
+        } catch (_) {}
+      }
+      if (adapterSlotMem != null) ffi.calloc.free(adapterSlotMem);
+      if (desc != null) ffi.calloc.free(desc);
+      if (factorySlot != null) ffi.calloc.free(factorySlot);
+      if (iid != null) ffi.calloc.free(iid);
+    }
+  }
+
+  /// Create a D3D11VA device context, preferring the NVIDIA adapter.
+  /// Returns an owned AVBufferRef (caller must unref), or null.
+  static Pointer<Void>? _createD3d11vaDevice(DynamicLibrary avutilLib) {
+    final _AvHwdeviceCtxCreate createFn;
+    try {
+      createFn = avutilLib
+          .lookupFunction<_AvHwdeviceCtxCreateNative, _AvHwdeviceCtxCreate>('av_hwdevice_ctx_create');
+    } catch (_) {
+      return null;
+    }
+    final nvidiaIdx = _findNvidiaAdapterIndex();
+    final order = <String?>[];
+    if (nvidiaIdx != null) order.add('$nvidiaIdx');
+    order.add(null);
+    order.add('0');
+    order.add('1');
+    order.add('3');
+    for (final dev in order) {
+      final holder = ffi.calloc<Pointer<Void>>();
+      final devPtr = dev == null ? nullptr : dev.toNativeUtf8().cast<Char>();
+      final rc = createFn(holder, _kHwDeviceTypeD3d11va, devPtr, nullptr, 0);
+      final ref = holder.value;
+      ffi.calloc.free(holder);
+      if (dev != null) ffi.calloc.free(devPtr);
+      if (rc == 0 && ref.address != 0) return ref;
+    }
+    return null;
+  }
 
   static H264Decoder load(String engineDir) {
     String path(String dll) => engineDir.isEmpty ? dll : '$engineDir\\$dll';
@@ -201,10 +385,51 @@ class H264Decoder {
     if (codec.address == 0) {
       throw StateError('avcodec_find_decoder(H264) returned null');
     }
-    final ctx = allocContext(codec);
-    final rc = open2(ctx, codec, nullptr);
+    final freeContext =
+        avcodec.lookupFunction<_AvcodecFreeContextNative, _AvcodecFreeContext>('avcodec_free_context');
+
+    // Prefer D3D11VA hardware decode (GPU; NVIDIA adapter preferred).
+    // Any failure falls back to the software decoder below.
+    Pointer<Void>? hwFrame;
+    _AvHwframeTransferData? hwTransfer;
+    var ctx = allocContext(codec);
+    var rc = -1;
+    try {
+      final avutilLib = DynamicLibrary.open(path('avutil-61.dll'));
+      final hwRef = _createD3d11vaDevice(avutilLib);
+      if (hwRef != null) {
+        final bufferRef =
+            avutilLib.lookupFunction<_AvBufferRefNative, _AvBufferRef>('av_buffer_ref');
+        final bufferUnref =
+            avutilLib.lookupFunction<_AvBufferUnrefNative, _AvBufferUnref>('av_buffer_unref');
+        Pointer<Pointer<Void>>.fromAddress(ctx.address + _kCodecCtxHwDeviceCtxOffset).value =
+            bufferRef(hwRef);
+        rc = open2(ctx, codec, nullptr);
+        _unrefBuffer(bufferUnref, hwRef);
+        if (rc >= 0) {
+          hwTransfer = avutilLib.lookupFunction<_AvHwframeTransferDataNative, _AvHwframeTransferData>(
+              'av_hwframe_transfer_data');
+          hwFrame = frameAlloc();
+        }
+      }
+    } catch (_) {
+      hwFrame = null;
+      hwTransfer = null;
+      rc = -1;
+    }
     if (rc < 0) {
-      throw StateError('avcodec_open2(H264) failed: $rc');
+      final dead = ctx;
+      ctx = allocContext(codec);
+      rc = open2(ctx, codec, nullptr);
+      if (rc < 0) {
+        throw StateError('avcodec_open2(H264) failed: $rc');
+      }
+      final holder = ffi.calloc<Pointer<Void>>();
+      holder.value = dead;
+      freeContext(holder);
+      ffi.calloc.free(holder);
+      hwFrame = null;
+      hwTransfer = null;
     }
     return H264Decoder._(
       ctx,
@@ -216,6 +441,8 @@ class H264Decoder {
       newPacket,
       frameUnref,
       flushBuffers,
+      hwFrame,
+      hwTransfer,
     );
   }
 
@@ -293,12 +520,29 @@ class H264Decoder {
       _frameUnref(_frame);
       return null; // EAGAIN/EOF: no frame ready yet
     }
+    var src = _frame;
+    var srcIsHwTransfer = false;
     try {
-      // AVFrame prefix (libavutil frame.h, stable across FFmpeg 6/7):
+      // AVFrame prefix (libavutil frame.h, stable across FFmpeg 6/7/8):
       // data[8] @0, linesize[8] @64, extended_data @96, width @104,
       // height @108, nb_samples @112, format @116.
-      Pointer<Uint8> planePtr(int i) => Pointer<Uint8>.fromAddress(_frame.cast<Uint64>()[i]);
-      final ints = _frame.cast<Int32>();
+      final srcFormat = _frame.cast<Int32>()[29];
+      if (_hwTransfer != null &&
+          _hwFrame != null &&
+          srcFormat != 0 &&
+          srcFormat != 13 &&
+          srcFormat != _kPixFmtNv12) {
+        // GPU-resident frame (D3D11VA): copy to system memory, then
+        // read planes from the transfer frame like a software frame.
+        if (_hwTransfer(_hwFrame, _frame, 0) < 0) {
+          _frameUnref(_hwFrame);
+          return null;
+        }
+        src = _hwFrame;
+        srcIsHwTransfer = true;
+      }
+      Pointer<Uint8> planePtr(int i) => Pointer<Uint8>.fromAddress(src.cast<Uint64>()[i]);
+      final ints = src.cast<Int32>();
       final width = ints[26];
       final height = ints[27];
       final format = ints[29];
@@ -307,7 +551,7 @@ class H264Decoder {
       final vStride = ints[18];
       if (width <= 0 || height <= 0) return null;
       // Only planar YUV420P/J420P (0/13) and NV12 (23) are handled; anything
-      // else (hwaccel formats) is skipped rather than misread.
+      // else (unsupported hwaccel formats) is skipped rather than misread.
       if (format != 0 && format != 13 && format != _kPixFmtNv12) return null;
       // Native memcpy via a typed view (a per-byte FFI loop cost
       // milliseconds per plane at 1080p).
@@ -342,6 +586,7 @@ class H264Decoder {
       );
     } finally {
       _frameUnref(_frame);
+      if (srcIsHwTransfer && _hwFrame != null) _frameUnref(_hwFrame);
     }
   }
 
@@ -352,6 +597,7 @@ class H264Decoder {
   void close() {
     _packetUnref(_pkt);
     _frameUnref(_frame);
+    if (_hwFrame != null) _frameUnref(_hwFrame);
     // Context/packet/frame allocations leak on close — process-lifetime
     // objects in practice (one per window, freed at host exit). Deliberate
     // prototype tradeoff; av*_free calls can be added with the leak audit.
