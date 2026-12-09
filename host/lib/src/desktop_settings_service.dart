@@ -77,6 +77,11 @@ class DesktopSettingsService extends ChangeNotifier {
   static const _bitrates = {'auto', '8M', '16M', '24M', '32M'};
   double iconScale = 1.0;
   double glassOpacity = 0.85;
+
+  /// Mouse-wheel speed multiplier (0.1..2.0): texture windows scale the
+  /// smoothed scroll glide by it; embedded windows pass it as the engine's
+  /// --scroll-step when the bundled exe supports it.
+  double scrollSpeed = 0.75;
   // Host window placement (physical px; 0 = unset). Restored at startup so
   // the shell reopens on the monitor/size the user left it on.
   int hostWinX = 0;
@@ -170,6 +175,7 @@ class DesktopSettingsService extends ChangeNotifier {
         hostWinMonitor = json['hostWinMonitor']?.toString() ?? '';
         focusHintDismissed = json['focusHintDismissed'] == true;
         renderMode = json['renderMode']?.toString() == 'texture' ? 'texture' : 'embedded';
+        scrollSpeed = ((json['scrollSpeed'] as num?)?.toDouble() ?? 0.75).clamp(0.1, 2.0);
       }
     } catch (_) {}
     // Auto-provision the companion auth token on first run. The host passes
@@ -210,6 +216,7 @@ class DesktopSettingsService extends ChangeNotifier {
     String? hostWinMonitor,
     bool? focusHintDismissed,
     String? renderMode,
+    double? scrollSpeed,
   }) async {
     if (preset != null) wallpaperPreset = preset;
     if (customPath != null) customImagePath = customPath;
@@ -236,6 +243,7 @@ class DesktopSettingsService extends ChangeNotifier {
     if (hostWinMonitor != null) this.hostWinMonitor = hostWinMonitor;
     if (focusHintDismissed != null) this.focusHintDismissed = focusHintDismissed;
     if (renderMode != null && (renderMode == 'embedded' || renderMode == 'texture')) this.renderMode = renderMode;
+    if (scrollSpeed != null) this.scrollSpeed = scrollSpeed.clamp(0.1, 2.0);
 
     notifyListeners();
     try {
@@ -270,6 +278,7 @@ class DesktopSettingsService extends ChangeNotifier {
         'hostWinMonitor': this.hostWinMonitor,
         'focusHintDismissed': this.focusHintDismissed,
         'renderMode': this.renderMode,
+        'scrollSpeed': scrollSpeed,
       };
       await f.writeAsString(const JsonEncoder.withIndent('  ').convert(map));
     } catch (_) {}

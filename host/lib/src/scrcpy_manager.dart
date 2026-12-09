@@ -168,6 +168,7 @@ class ScrcpyManager {
     bool multiInstance = false,
     int? densityOverride,
     int? maxFpsOverride,
+    bool scrollStepSupported = false,
     DesktopSettingsService? settingsOverride,
     String? imePolicyOverride,
     bool? audioEnabledOverride,
@@ -195,6 +196,7 @@ class ScrcpyManager {
         '--display-ime-policy=${imePolicyOverride ?? s.imePolicy}',
         '--video-codec=${s.videoCodec}',
         '--max-fps=${maxFpsOverride ?? (settingsOverride == null ? hostRefreshFps() : 60)}',
+        if (scrollStepSupported) '--scroll-step=${s.scrollSpeed.toStringAsFixed(2)}',
         '-b', _resolveBitrate(s, width, height),
         if ((audioEnabledOverride ?? s.audioEnabled)) ...[
           '--audio-buffer=50',
@@ -233,6 +235,23 @@ class ScrcpyManager {
   Future<RunningWindow> launchMirror(String deviceId, String label, {bool control = false}) =>
       _launch(_specForMirror(deviceId, label, control: control), deviceId: deviceId);
 
+  bool? _scrollStepSupported;
+
+  /// One-time capability probe for the fork's wheel-scaling option: builds
+  /// with the patch accept --scroll-step and print help (exit 0); older
+  /// bundled exes reject the unknown option. Warmed async on first embedded
+  /// launch and cached for the session, so the flag is only ever passed to
+  /// an exe that understands it.
+  Future<void> _probeScrollStepSupport() async {
+    if (_scrollStepSupported != null) return;
+    var ok = false;
+    try {
+      final res = await Process.run(engine.scrcpyPath, ['--scroll-step=1', '--help']).timeout(const Duration(seconds: 5));
+      ok = res.exitCode == 0;
+    } catch (_) {}
+    _scrollStepSupported = ok;
+  }
+
   Future<RunningWindow> launchApp(
     String deviceId,
     String package, {
@@ -254,6 +273,7 @@ class ScrcpyManager {
         audioEnabledOverride: audioEnabledOverride,
       );
     }
+    unawaited(_probeScrollStepSupport());
     return _launch(
       specForApp(
         deviceId,
@@ -263,6 +283,7 @@ class ScrcpyManager {
         densityOverride: densityOverride,
         imePolicyOverride: imePolicyOverride,
         audioEnabledOverride: audioEnabledOverride,
+        scrollStepSupported: _scrollStepSupported ?? false,
       ),
       deviceId: deviceId,
       package: package,

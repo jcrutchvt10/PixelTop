@@ -145,6 +145,41 @@ void main() {
     });
   });
 
+  group('ScrollSmoother', () {
+    test('drains in <=0.25 steps and empties', () {
+      final s = ScrollSmoother();
+      s.add(0, -1.0); // one notch
+      var steps = 0;
+      while (true) {
+        final step = s.drainStep();
+        if (step == null) break;
+        expect(step.v.abs(), lessThanOrEqualTo(0.25));
+        expect(step.v, lessThan(0));
+        steps++;
+      }
+      expect(steps, 4);
+      expect(s.hasPending, isFalse);
+    });
+
+    test('reversal cancels pending glide', () {
+      final s = ScrollSmoother();
+      s.add(0, -2.0);
+      s.drainStep();
+      s.add(0, 1.0); // reverse direction
+      expect(s.pendingV, 1.0); // pending dropped, new amount only
+    });
+
+    test('pending clamped to maxPending', () {
+      final s = ScrollSmoother();
+      s.add(0, 100);
+      expect(s.pendingV, 3.0);
+    });
+
+    test('empty drain returns null', () {
+      expect(ScrollSmoother().drainStep(), isNull);
+    });
+  });
+
   group('StreamStats', () {
     test('snapshot reports counters and average decode time', () {
       final s = StreamStats()

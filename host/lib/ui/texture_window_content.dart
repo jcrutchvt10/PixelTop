@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../src/desktop_settings_service.dart';
 import '../src/stream/scrcpy_stream_client.dart';
 
 /// Phase-3 texture-mode window content: a Flutter [Texture] fed by an
@@ -22,10 +25,18 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
   final Set<int> _downPointers = {};
   int _keyRepeat = 0;
 
+  // Wheel smoothing: deltas accumulate here and drain as small scroll
+  // events on a 16 ms timer (see onPointerSignal).
+  final ScrollSmoother _scrollSmoother = ScrollSmoother();
+  Timer? _scrollTimer;
+  int _scrollX = 0;
+  int _scrollY = 0;
+
   ScrcpyStreamClient get _client => widget.client;
 
   @override
   void dispose() {
+    _scrollTimer?.cancel();
     _focusNode.dispose();
     super.dispose();
   }
@@ -101,6 +112,16 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
     return (x: x, y: y);
   }
 
+  void _drainScroll() {
+    final step = _scrollSmoother.drainStep();
+    if (step == null) {
+      _scrollTimer?.cancel();
+      _scrollTimer = null;
+      return;
+    }
+    _client.injectScroll(x: _scrollX, y: _scrollY, hscroll: step.h, vscroll: step.v);
+  }
+
   @override
   Widget build(BuildContext context) {
     // The Listener+LayoutBuilder live INSIDE the AspectRatio so pointer
@@ -145,12 +166,19 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
           onPointerSignal: (e) {
             if (e is PointerScrollEvent) {
               final p = _toVideo(e.localPosition, size);
-              _client.injectScroll(
-                x: p.x,
-                y: p.y,
-                hscroll: (-e.scrollDelta.dx).clamp(-16.0, 16.0),
-                vscroll: (-e.scrollDelta.dy).clamp(-16.0, 16.0),
+              _scrollX = p.x;
+              _scrollY = p.y;
+              // Flutter reports wheel delta in logical px (120 per notch
+              // on Windows). Convert to Android axis units (1.0/notch),
+              // scale by the scroll-speed setting, and glide: the
+              // smoother emits <=0.25-unit events every 16 ms instead of
+              // one full-scale jump per notch.
+              final speed = DesktopSettingsService.instance.scrollSpeed;
+              _scrollSmoother.add(
+                -e.scrollDelta.dx / 120.0 * speed,
+                -e.scrollDelta.dy / 120.0 * speed,
               );
+              _scrollTimer ??= Timer.periodic(const Duration(milliseconds: 16), (_) => _drainScroll());
             }
           },
                   child: Texture(textureId: widget.textureId, filterQuality: FilterQuality.medium),

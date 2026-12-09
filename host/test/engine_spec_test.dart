@@ -52,6 +52,15 @@ void main() {
       expect(spec.args.join(' '), isNot(contains('uhid')));
     });
 
+    test('scroll-step arg only when engine supports it', () {
+      // Default (probe unknown/unsupported): the flag must be absent so
+      // older bundled exes never see an unknown option.
+      final plain = manager.specForApp('SERIAL', 'p');
+      expect(plain.args.join(' '), isNot(contains('--scroll-step')));
+      final stepped = manager.specForApp('SERIAL', 'p', scrollStepSupported: true);
+      expect(stepped.args, contains('--scroll-step=0.75'));
+    });
+
     test('audio arg follows the setting', () {
       settings.audioEnabled = false;
       expect(manager.specForApp('SERIAL', 'p').args, contains('--no-audio'));

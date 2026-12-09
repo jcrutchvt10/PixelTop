@@ -738,6 +738,27 @@ class _SettingsDialogState extends State<SettingsDialog> {
               setState(() {});
             },
           ),
+          const SizedBox(height: 16),
+          const Text(
+            'Mouse Wheel Speed',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'How far one wheel notch scrolls. Texture windows glide smoothly between notches; embedded windows apply it at launch once the bundled engine is rebuilt with the scroll-step patch.',
+            style: TextStyle(fontSize: 12, color: Colors.white60),
+          ),
+          Slider(
+            value: settings.scrollSpeed,
+            min: 0.1,
+            max: 2.0,
+            divisions: 38,
+            label: '${(settings.scrollSpeed * 100).round()}%',
+            onChanged: (v) {
+              settings.update(scrollSpeed: v);
+              setState(() {});
+            },
+          ),
           const SizedBox(height: 24),
           const Text(
             'Virtual Display Resolution',

@@ -283,6 +283,49 @@ class FramePacer {
 
 /// Per-stream counters surfaced by diagnostics + the title-bar stats dialog.
 /// Kept allocation-free on the hot path (plain ints + two timestamps).
+/// Accumulates wheel deltas and drains them as a stream of small scroll
+/// events (at most [maxStep] axis units per tick) instead of one
+/// full-scale event per notch. Android apps quantize per MotionEvent, so
+/// spreading one notch over several events turns a jump into a glide and
+/// lets a reverse flick cancel the remainder. Pending amount is clamped
+/// so a fast wheel spin cannot queue a long catch-up scroll.
+class ScrollSmoother {
+  ScrollSmoother({this.maxStep = 0.25, this.maxPending = 3.0});
+
+  final double maxStep;
+  final double maxPending;
+  double _h = 0;
+  double _v = 0;
+
+  double get pendingH => _h;
+  double get pendingV => _v;
+  bool get hasPending => _h != 0 || _v != 0;
+
+  void add(double h, double v) {
+    // Opposing direction drops the pending glide on that axis first.
+    if ((_h > 0 && h < 0) || (_h < 0 && h > 0)) _h = 0;
+    if ((_v > 0 && v < 0) || (_v < 0 && v > 0)) _v = 0;
+    _h = (_h + h).clamp(-maxPending, maxPending);
+    _v = (_v + v).clamp(-maxPending, maxPending);
+  }
+
+  ({double h, double v})? drainStep() {
+    if (!hasPending) return null;
+    final h = _h.clamp(-maxStep, maxStep);
+    final v = _v.clamp(-maxStep, maxStep);
+    _h -= h;
+    _v -= v;
+    if (_h.abs() < 0.001) _h = 0;
+    if (_v.abs() < 0.001) _v = 0;
+    return (h: h, v: v);
+  }
+
+  void reset() {
+    _h = 0;
+    _v = 0;
+  }
+}
+
 class StreamStats {
   int sessions = 0;
   int configPackets = 0;
