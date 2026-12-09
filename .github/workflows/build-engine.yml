@@ -49,6 +49,10 @@ jobs:
           cp scrcpy/server/build/outputs/apk/release/server-release-unsigned.apk out/scrcpy-server
           ls -la out
 
+      - name: Verify dist server hash (warns if dist absent, fails on mismatch)
+        shell: pwsh
+        run: ./scripts/check-engine-server-hash.ps1 -BuiltPath out/scrcpy-server
+
       - uses: actions/upload-artifact@v4
         with:
           name: scrcpy-engine-win64
