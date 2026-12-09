@@ -214,6 +214,7 @@ void main() {
       expect(snap, contains('avgDecode=5.00ms'));
       expect(snap, contains('touch=2'));
       expect(snap, contains('lastFrame=never'));
+      expect(snap, contains('shed=0'));
     });
   });
 

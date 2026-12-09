@@ -34,8 +34,15 @@ class FlutterWindow : public Win32Window {
   // engine pulls them via the pixel-buffer callback on the raster thread.
   struct TextureProvider {
     mutable std::mutex mutex;
+    // RGBA path (direct decoder fallback).
     std::vector<uint8_t> rgba;
-    std::vector<uint8_t> scratch;  // scaled copy when surface size != frame size
+    // YUV path (worker decode): planes + strides, converted on the
+    // raster thread in TextureCopyCallback (fused with scaling).
+    std::vector<uint8_t> y, u, v, uv;
+    int format = 0;
+    int yStride = 0, uStride = 0, vStride = 0, uvStride = 0;
+    bool hasYuv = false;
+    std::vector<uint8_t> scratch;  // converted/scaled RGBA output
     int width = 0;
     int height = 0;
     FlutterDesktopPixelBuffer buffer{};

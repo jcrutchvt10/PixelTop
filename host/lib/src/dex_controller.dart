@@ -98,6 +98,7 @@ class DexController extends ChangeNotifier {
 
   AdbClient? _adb;
   VirtualDisplayPolicy? _displayPolicy;
+  final _portraitLockedCache = <String, bool>{};
   AdbClient get adb {
     final client = _adb;
     if (client == null) {
@@ -198,14 +199,18 @@ class DexController extends ChangeNotifier {
       engine: located,
       onWindowExited: (_) => onWindowExited?.call(),
       onDisplayCreated: (window, displayId) async {
-        final device = selected?.device;
+        final device = _deviceById(window.deviceId)?.device ?? selected?.device;
         if (device != null) {
           await _displayPolicy?.applyVirtualDisplay(
             device.id,
             displayId,
-            density: effectiveDisplayDensity,
+            density: window.appliedDensity ?? effectiveDisplayDensity,
+            // Read at wm-density time: a layer commit may have re-fit
+            // Auto density while earlier setup shells were in flight.
+            densityNow: () => window.appliedDensity ?? effectiveDisplayDensity,
           );
         }
+        unawaited(probePortraitLockedAfterStart(window));
       },
     );
     _scrcpy!.adbExePath = adbPath;
@@ -428,8 +433,10 @@ class DexController extends ChangeNotifier {
         statusMessage = 'Auto-launching $auto…';
         _scrcpy?.appendExternalLog('autolaunch: $auto');
         unawaited(_guard(() async {
+          final autoPortraitLocked = await isPortraitLockedPackage(selected!.device.id, auto);
           await scrcpy.launchApp(selected!.device.id, auto,
               densityOverride: effectiveDisplayDensity,
+              portraitLocked: autoPortraitLocked,
               useTexture: DesktopSettingsService.instance.renderMode == 'texture');
           unawaited(refreshAppLocation(auto));
         }));
@@ -630,6 +637,45 @@ class DexController extends ChangeNotifier {
     return s.resolvedDensity(deviceDensity: selected?.displayDensity, vdWidthPx: s.displayWidth);
   }
 
+  /// Single-shot portrait-lock probe from the running activity record
+  /// (`pm dump` does not reliably include screenOrientation). Only
+  /// positive results are cached: a miss usually means "not running yet".
+  Future<bool> _queryPortraitLocked(String deviceId, String package) async {
+    try {
+      final dump = await adb.shell(deviceId, 'dumpsys activity activities');
+      return VirtualDisplayPolicy.isPortraitLockedOrientation(dump, package: package);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> isPortraitLockedPackage(String deviceId, String package) async {
+    final key = '$deviceId|$package';
+    if (_portraitLockedCache[key] == true) return true;
+    final locked = await _queryPortraitLocked(deviceId, package);
+    if (locked) _portraitLockedCache[key] = true;
+    return locked;
+  }
+
+  /// After the app has started on its VD, watch its activity record for a
+  /// portrait request and flag the window; the layer then re-commits at a
+  /// portrait size (one orientation-change resize).
+  Future<void> probePortraitLockedAfterStart(RunningWindow window) async {
+    final pkg = window.package;
+    if (pkg == null || window.portraitLocked) return;
+    for (var i = 0; i < 8; i++) {
+      if (window.portraitLocked) return;
+      final locked = await _queryPortraitLocked(window.deviceId, pkg);
+      if (locked) {
+        _portraitLockedCache['${window.deviceId}|$pkg'] = true;
+        window.portraitLocked = true;
+        notifyListeners();
+        return;
+      }
+      await Future.delayed(const Duration(seconds: 1));
+    }
+  }
+
   Future<void> launchPackage(String package, {bool forceStop = false, bool multiInstance = false}) async {
     final device = selected;
     if (device == null) return;
@@ -642,6 +688,7 @@ class DexController extends ChangeNotifier {
       if (DesktopSettingsService.instance.applyWindowingPolicy) {
         await _displayPolicy?.applyDeviceDefaults(device.device.id);
       }
+      final portraitLocked = await isPortraitLockedPackage(device.device.id, package);
       await scrcpy.launchApp(
         device.device.id,
         package,
@@ -650,6 +697,7 @@ class DexController extends ChangeNotifier {
         densityOverride: effectiveDisplayDensity,
         imePolicyOverride: AppPrefsService.instance.imePolicy(package),
         audioEnabledOverride: AppPrefsService.instance.audioEnabled(package),
+        portraitLocked: portraitLocked,
         useTexture: DesktopSettingsService.instance.renderMode == 'texture',
       );
       _saveSession();
@@ -749,6 +797,7 @@ class DexController extends ChangeNotifier {
         'am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n $component',
       );
       _scrcpy?.appendExternalLog('deferred start: $component on display $displayId');
+      unawaited(probePortraitLockedAfterStart(window));
     } catch (e) {
       _scrcpy?.appendExternalLog('deferred start FAILED for $pkg: $e');
     }
@@ -796,9 +845,19 @@ class DexController extends ChangeNotifier {
   Future<void> applyAutoDensity(RunningWindow window, int widthPx) async {
     final s = DesktopSettingsService.instance;
     if (s.displayDensity != DesktopSettingsService.densityAuto) return;
-    final displayId = window.virtualDisplayId;
-    final device = selected?.device;
-    if (displayId == null || device == null || widthPx <= 0) return;
+    final device = _deviceById(window.deviceId)?.device ?? selected?.device;
+    if (device == null || widthPx <= 0) return;
+    int? displayId = window.virtualDisplayId;
+    if (displayId == null) {
+      // Display-created log line missed (race): resolve from dumpsys
+      // instead of silently never applying density for this window.
+      final ids = await _displayPolicy?.findScrcpyDisplayIds(device.id) ?? const [];
+      if (ids.isNotEmpty) {
+        displayId = ids.last;
+        window.virtualDisplayId = displayId;
+      }
+    }
+    if (displayId == null) return;
     final density = autoFitDensity(widthPx);
     final applied = window.appliedDensity;
     if (applied != null && (density - applied).abs() < 4) return;

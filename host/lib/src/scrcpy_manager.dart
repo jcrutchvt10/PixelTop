@@ -54,6 +54,10 @@ class RunningWindow {
   /// Auto-density hysteresis compares against it.
   int? appliedDensity;
 
+  /// True when the app requests a portrait orientation lock; the layer
+  /// then fits a portrait rect/VD instead of forcing landscape.
+  bool portraitLocked = false;
+
   /// Embedded-mode deferred start: app launch waits until after embed +
   /// first size commit (DexController.syncVirtualDisplayForWindow), so
   /// size-caching apps (e.g. React Native) start at the final VD size.
@@ -269,6 +273,7 @@ class ScrcpyManager {
     int? densityOverride,
     String? imePolicyOverride,
     bool? audioEnabledOverride,
+    bool portraitLocked = false,
     bool useTexture = false,
   }) {
     if (useTexture && adbExePath != null) {
@@ -280,6 +285,7 @@ class ScrcpyManager {
         densityOverride: densityOverride,
         imePolicyOverride: imePolicyOverride,
         audioEnabledOverride: audioEnabledOverride,
+        portraitLocked: portraitLocked,
       );
     }
     unawaited(_probeScrollStepSupport());
@@ -301,6 +307,7 @@ class ScrcpyManager {
       package: package,
       deferStartApp: !multiInstance,
       startAppForceStop: forceStop,
+      portraitLocked: portraitLocked,
     );
   }
 
@@ -314,6 +321,7 @@ class ScrcpyManager {
     int? densityOverride,
     String? imePolicyOverride,
     bool? audioEnabledOverride,
+    bool portraitLocked = false,
   }) {
     final completer = Completer<RunningWindow>();
     _launchQueue = _launchQueue.then((_) async {
@@ -334,13 +342,20 @@ class ScrcpyManager {
           return res.stdout.toString();
         }
 
+        int? pendingDisplayId;
         void handleLog(String line) {
           _appendLog(line);
           final did = VirtualDisplayPolicy.parseDisplayId(line);
+          if (did == null) return;
           final r = created;
-          if (did != null && r != null) {
+          if (r != null) {
             r.virtualDisplayId = did;
             onDisplayCreated?.call(r, did);
+          } else {
+            // The display-created log line can arrive before start()
+            // returns (and before `created` exists); buffer it instead
+            // of dropping the display id forever.
+            pendingDisplayId = did;
           }
         }
 
@@ -372,7 +387,13 @@ class ScrcpyManager {
           streamClient: client,
         );
         running.appliedDensity = density;
+        running.portraitLocked = portraitLocked;
         created = running;
+        final pendingDid = pendingDisplayId;
+        if (pendingDid != null) {
+          running.virtualDisplayId = pendingDid;
+          onDisplayCreated?.call(running, pendingDid);
+        }
         _windows[id] = running;
         Win32Job.instance.assignChild(client.serverProcess.pid);
         _appendLog('> texture-stream $package scid=${client.scid.toRadixString(16).padLeft(8, '0')} texture=$textureId fps=${client.maxFps} density=$density');
@@ -399,6 +420,7 @@ class ScrcpyManager {
     String? package,
     bool deferStartApp = false,
     bool startAppForceStop = false,
+    bool portraitLocked = false,
   }) async {
     final completer = Completer<RunningWindow>();
     _launchQueue = _launchQueue.then((_) async {
@@ -425,6 +447,7 @@ class ScrcpyManager {
         deviceId: deviceId,
       );
       running.startAppDeferred = deferStartApp;
+      running.portraitLocked = portraitLocked;
       running.startAppForceStop = startAppForceStop;
       running.startAppPackage = package;
       _windows[id] = running;

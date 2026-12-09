@@ -53,6 +53,38 @@ package:com.example.a
         isNull,
       );
     });
+
+    test('portrait-locked orientation detection from pm dump', () {
+      expect(
+        VirtualDisplayPolicy.isPortraitLockedOrientation(
+          'requestedOrientation=SCREEN_ORIENTATION_PORTRAIT',
+        ),
+        isTrue,
+      );
+      expect(
+        VirtualDisplayPolicy.isPortraitLockedOrientation(
+          'requestedOrientation=SCREEN_ORIENTATION_LANDSCAPE',
+        ),
+        isFalse,
+      );
+      expect(
+        VirtualDisplayPolicy.isPortraitLockedOrientation('no orientation here'),
+        isFalse,
+      );
+      // Scoped: another app's PORTRAIT later in the dump must not leak in.
+      const scoped =
+          'packageName=com.example.a\nrequestedOrientation=SCREEN_ORIENTATION_FULL_USER\nrequestedOrientation=SCREEN_ORIENTATION_PORTRAIT';
+      expect(
+        VirtualDisplayPolicy.isPortraitLockedOrientation(scoped, package: 'com.example.a'),
+        isFalse,
+      );
+      const locked =
+          'packageName=com.example.b\nrequestedOrientation=SCREEN_ORIENTATION_PORTRAIT';
+      expect(
+        VirtualDisplayPolicy.isPortraitLockedOrientation(locked, package: 'com.example.b'),
+        isTrue,
+      );
+    });
   });
 
   group('wm density parsing', () {

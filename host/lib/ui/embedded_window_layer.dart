@@ -131,6 +131,8 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   final _searchAttempts = <String, int>{};
   final _lastPhysical = <String, _PhysicalRect>{};
   final _embedFailed = <String>{};
+  final _textureCommitted = <String>{};
+  final _portraitCommitted = <String>{};
   Size _canvasSize = Size.zero;
   Timer? _retryTimer;
   bool _loaded = false;
@@ -359,6 +361,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     _searchAttempts.removeWhere((id, _) => !currentIds.contains(id));
     _lastPhysical.removeWhere((id, _) => !currentIds.contains(id));
     _embedFailed.removeWhere((id) => !currentIds.contains(id));
+    _textureCommitted.removeWhere((id) => !currentIds.contains(id));
     _zOrder.removeWhere((id) => !currentIds.contains(id));
     var changed = false;
     for (final window in windows) {
@@ -463,7 +466,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
         if (host != null) {
           Win32WindowService.prepareHostWindow(host);
           final bounds = _bounds[window.id] ?? _defaultBounds(window);
-          final physical = _toPhysical(bounds, context);
+          final physical = _toPhysical(window, bounds, context);
           changed = Win32WindowService.embedChild(hwnd, host, x: physical.x, y: physical.y, width: physical.width, height: physical.height) || changed;
           if (changed) {
             _hwnds[window.id] = hwnd;
@@ -483,31 +486,48 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     if (changed && mounted) setState(() {});
   }
 
-  _PhysicalRect _toPhysical(WindowBounds bounds, BuildContext context) {
+  _PhysicalRect _toPhysical(RunningWindow window, WindowBounds bounds, BuildContext context) {
     // After SetParent the scrcpy HWND is a child of the Flutter host, so
     // SetWindowPos uses client-relative coordinates (the same space as this
     // layer). The frame strip (see _kFrameInset) stays Flutter-owned.
     final r = physicalRectForBounds(bounds, MediaQuery.devicePixelRatioOf(context));
+    if (window.portraitLocked) {
+      // Portrait-only apps: fit a portrait rect (9:20) centered in the
+      // card content area. The VD follows this rect (flex/resize), so
+      // the app lays out in portrait instead of being forced wide.
+      var w = (r.height * 0.45).round() & ~1;
+      if (w < 2) w = 2;
+      if (w > r.width) w = r.width & ~1;
+      return _PhysicalRect(x: r.x + ((r.width - w) >> 1), y: r.y, width: w, height: r.height);
+    }
     return _PhysicalRect(x: r.x, y: r.y, width: r.width, height: r.height);
   }
 
   void _moveNative(RunningWindow window, WindowBounds bounds, {bool interactive = true}) {
-    if (!interactive) {
-      // Resize commit point (both modes): Auto density re-fits logical
-      // width to the new card size via live `wm density`.
-      controller.applyAutoDensity(window, _toPhysical(bounds, context).width);
-    }
     if (window.streamClient != null) {
       // Texture mode: virtual display follows the card on commit only
       // (one RESIZE_DISPLAY per drag, mirroring the embedded WM_SIZE rule).
       if (!interactive) {
-        final physical = _toPhysical(bounds, context);
+        final physical = _toPhysical(window, bounds, context);
         window.streamClient!.resizeDisplay(physical.width, physical.height);
-        // First commit: VD is now at card size — safe to start the app
-        // (deferred START_APP; see ScrcpyStreamClient.start).
-        window.streamClient!.flushStartApp();
+        // Density must land BEFORE the deferred app start: apps cache
+        // display metrics at their first frame, and flipping density
+        // afterwards leaves text/layout mismatched (clipped rows). The
+        // backstop timer in the client covers a wedged adb call.
+        unawaited(() async {
+          try {
+            await controller.applyAutoDensity(window, physical.width);
+          } catch (_) {}
+          window.streamClient?.flushStartApp();
+          unawaited(controller.probePortraitLockedAfterStart(window));
+        }());
       }
       return;
+    }
+    if (!interactive) {
+      // Resize commit point (embedded): Auto density re-fits logical
+      // width to the new card size via live `wm density`.
+      controller.applyAutoDensity(window, _toPhysical(window, bounds, context).width);
     }
     final hwnd = _hwnds[window.id];
     if (hwnd == null) return;
@@ -519,7 +539,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
       Win32WindowService.removeFocusTarget(hwnd);
       return;
     }
-    final physical = _toPhysical(bounds, context);
+    final physical = _toPhysical(window, bounds, context);
     final previous = _lastPhysical[window.id];
     if (previous == physical) {
       // Client-relative rect unchanged, but the host may have moved to
@@ -573,7 +593,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
         final bounds = _bounds[window.id];
         final host = Win32WindowService.findHostWindow();
         if (bounds != null && host != null) {
-          final physical = _toPhysical(bounds, context);
+          final physical = _toPhysical(window, bounds, context);
           _updateFocusTarget(window.id, hwnd, physical, host);
           Win32WindowService.bringChildToFront(hwnd);
         }
@@ -701,7 +721,25 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   void _syncNativeBounds(List<RunningWindow> windows) {
     for (final window in windows) {
       final bounds = _bounds[window.id];
-      if (bounds != null) _moveNative(window, bounds);
+      if (bounds == null) continue;
+      _moveNative(window, bounds);
+      // Texture windows get exactly one initial commit (resize + density
+      // + deferred-app flush) at their restored/default bounds. Without
+      // it the VD stays at the provisional launch size, the app starts
+      // there via the backstop timer, and size/density never re-fit —
+      // the stretched/mis-scaled card symptom. _setBounds is the single
+      // commit point; safe here because this runs post-frame/on timer.
+      if (window.streamClient != null && !_textureCommitted.contains(window.id)) {
+        _textureCommitted.add(window.id);
+        _setBounds(window, bounds);
+      }
+      // Post-start portrait probe flipped this window: re-commit once at
+      // portrait size (embedded posts WM_SIZE; texture resizes VD +
+      // re-fits density). The app sees one orientation-change resize.
+      if (window.portraitLocked && !_portraitCommitted.contains(window.id)) {
+        _portraitCommitted.add(window.id);
+        _setBounds(window, bounds);
+      }
     }
   }
 }

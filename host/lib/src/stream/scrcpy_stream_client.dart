@@ -15,6 +15,7 @@ import 'dart:ui' show Size;
 
 import 'package:flutter/foundation.dart' show ValueNotifier;
 
+import 'decode_worker.dart';
 import 'h264_decoder.dart';
 import 'texture_channel.dart';
 
@@ -184,6 +185,16 @@ const int kActionDown = 0;
 const int kActionUp = 1;
 const int kActionMove = 2;
 
+/// Bounded decode pipeline depth (packets sent to the worker ahead of
+/// replies). Beyond this the client sheds load via RESET_VIDEO instead
+/// of queueing stale frames behind the worker.
+// Pipeline depth for the decode worker. Live stats showed shed=106 at
+// depth 3 (avg decode only 3.9ms — keyframe bursts + plane-transfer
+// latency, not steady-state): every shed costs a RESET_VIDEO freeze.
+// Depth 8 absorbs bursts; planes are transferable (zero-copy-ish) so
+// the memory cost stays small.
+const int kMaxDecodeInFlight = 8;
+
 /// Buffered exact-read wrapper over a socket stream.
 class _Conn {
   _Conn(this.socket) {
@@ -334,6 +345,7 @@ class StreamStats {
   int framesPushed = 0;
   int framesPacerDropped = 0;
   int framesSkippedPaused = 0;
+  int framesShed = 0;
   int decodeMicros = 0;
   int pauseCount = 0;
   int targetFps = 60;
@@ -351,7 +363,7 @@ class StreamStats {
     String fmt(DateTime? t) => t == null ? 'never' : t.toIso8601String();
     return 'stream stats:\n'
         '  sessions=$sessions config=$configPackets packets=$packetsReceived\n'
-        '  decoded=$framesDecoded pushed=$framesPushed pacerDropped=$framesPacerDropped skippedPaused=$framesSkippedPaused\n'
+        '  decoded=$framesDecoded pushed=$framesPushed pacerDropped=$framesPacerDropped skippedPaused=$framesSkippedPaused shed=$framesShed\n'
         '  avgDecode=${avgDecodeMs.toStringAsFixed(2)}ms pauses=$pauseCount fps target=$targetFps encodeCap=$maxFps\n'
         '  input touch=$touchCount scroll=$scrollCount keys=$keyCount text=$textCount\n'
         '  lastFrame=${fmt(lastFrameAt)} lastInput=${fmt(lastInputAt)}';
@@ -366,7 +378,8 @@ class ScrcpyStreamClient {
     required this.deviceId,
     required this._video,
     required this._control,
-    required this._decoder,
+    this._decoder,
+    this._worker,
     required this._runAdb,
     required this.textureId,
     required this.maxFps,
@@ -394,7 +407,8 @@ class ScrcpyStreamClient {
 
   final _Conn _video;
   final Socket _control;
-  final H264Decoder _decoder;
+  final H264Decoder? _decoder;
+  final DecodeWorker? _worker;
   final AdbRunner _runAdb;
 
   FrameCallback? onFrame;
@@ -417,6 +431,15 @@ class ScrcpyStreamClient {
   String deviceName = '';
   bool _disposed = false;
   bool _disconnectNotified = false;
+
+  // Worker pipeline state. _gen invalidates in-flight replies on
+  // shed/pause-resume/session restart; _shedding drops packets until
+  // the post-RESET_VIDEO config packet resyncs the decoder.
+  int _gen = 0;
+  int _seq = 0;
+  int _inFlight = 0;
+  bool _shedding = false;
+  StreamSubscription<Map<dynamic, dynamic>>? _workerSub;
 
   /// Start scrcpy-server on the device and connect video+control sockets.
   /// [runAdb] executes adb argument lists (controller-owned AdbClient
@@ -490,7 +513,16 @@ class ScrcpyStreamClient {
     proc.stderr.transform(utf8Decoder).listen(forwardLog, onError: (_) {});
 
     // Load the decoder first: fail fast before touching the device.
-    final decoder = H264Decoder.load(engineDir);
+    // Prefer the decode worker isolate (decode+convert off the UI
+    // isolate — main-isolate conversion stuttered the mouse at 1080p);
+    // fall back to in-process decode if the isolate cannot spawn.
+    H264Decoder? decoder;
+    DecodeWorker? worker;
+    try {
+      worker = await DecodeWorker.spawn(engineDir);
+    } catch (_) {
+      decoder = H264Decoder.load(engineDir);
+    }
     _Conn videoConn;
     Socket controlSocket;
     try {
@@ -521,6 +553,7 @@ class ScrcpyStreamClient {
         video: videoConn,
         control: controlSocket,
         decoder: decoder,
+        worker: worker,
         runAdb: runAdb,
         textureId: textureId,
         maxFps: maxFps,
@@ -531,6 +564,7 @@ class ScrcpyStreamClient {
       );
       client.deviceName = deviceName;
       client.stats.maxFps = maxFps;
+      client._attachWorker();
       if (deferStartApp) {
         // The VD was just created at a provisional size; the window layer
         // flushes START_APP after the first bounds commit resizes the VD
@@ -547,6 +581,9 @@ class ScrcpyStreamClient {
       unawaited(client._controlDrain());
       return client;
     } catch (e) {
+      try {
+        await worker?.close();
+      } catch (_) {}
       try {
         await listener.close();
       } catch (_) {}
@@ -568,6 +605,112 @@ class ScrcpyStreamClient {
     return int.tryParse(b) ?? 8000000;
   }
 
+  void _attachWorker() {
+    final worker = _worker;
+    if (worker == null) return;
+    _workerSub = worker.replies.listen(_onWorkerReply);
+  }
+
+  void _onWorkerReply(Map<dynamic, dynamic> msg) {
+    if (_disposed) return;
+    if ((msg['gen'] as int? ?? -1) != _gen) return; // stale generation
+    _inFlight = math.max(0, _inFlight - 1);
+    stats.decodeMicros += (msg['micros'] as int? ?? 0);
+    if (msg['type'] != 'frame') return;
+    if (_paused) {
+      stats.framesSkippedPaused++;
+      return;
+    }
+    // Worker frames are YUV planes; conversion happens natively in the
+    // runner (fused with texture scaling), not in Dart.
+    final uT = msg['u'];
+    final vT = msg['v'];
+    final uvT = msg['uv'];
+    _handleDecodedYuv(
+      width: msg['w'] as int,
+      height: msg['h'] as int,
+      format: msg['format'] as int,
+      y: rgbaFromTransferable(msg['y']),
+      yStride: msg['yStride'] as int,
+      u: uT == null ? null : rgbaFromTransferable(uT),
+      uStride: (msg['uStride'] as int?) ?? 0,
+      v: vT == null ? null : rgbaFromTransferable(vT),
+      vStride: (msg['vStride'] as int?) ?? 0,
+      uv: uvT == null ? null : rgbaFromTransferable(uvT),
+      uvStride: (msg['uvStride'] as int?) ?? 0,
+    );
+  }
+
+  void _handleDecodedFrame(Uint8List rgba, int width, int height) {
+    stats.framesDecoded++;
+    final now = DateTime.now();
+    stats.lastFrameAt = now;
+    frameWidth = width;
+    frameHeight = height;
+    if (frameSize.value.width != width.toDouble() || frameSize.value.height != height.toDouble()) {
+      frameSize.value = Size(width.toDouble(), height.toDouble());
+    }
+    final sizeChanged = width != _lastPushedWidth || height != _lastPushedHeight;
+    if (_pacer.shouldPush(now, force: sizeChanged)) {
+      _pacer.markPushed(now);
+      _lastPushedWidth = width;
+      _lastPushedHeight = height;
+      stats.framesPushed++;
+      unawaited(TextureChannel.pushFrame(textureId, rgba, width, height).catchError((_) {}));
+      onFrame?.call(rgba, width, height);
+    } else {
+      stats.framesPacerDropped++;
+    }
+  }
+
+  void _handleDecodedYuv({
+    required int width,
+    required int height,
+    required int format,
+    required Uint8List y,
+    required int yStride,
+    Uint8List? u,
+    int uStride = 0,
+    Uint8List? v,
+    int vStride = 0,
+    Uint8List? uv,
+    int uvStride = 0,
+  }) {
+    stats.framesDecoded++;
+    final now = DateTime.now();
+    stats.lastFrameAt = now;
+    frameWidth = width;
+    frameHeight = height;
+    if (frameSize.value.width != width.toDouble() || frameSize.value.height != height.toDouble()) {
+      frameSize.value = Size(width.toDouble(), height.toDouble());
+    }
+    final sizeChanged = width != _lastPushedWidth || height != _lastPushedHeight;
+    if (_pacer.shouldPush(now, force: sizeChanged)) {
+      _pacer.markPushed(now);
+      _lastPushedWidth = width;
+      _lastPushedHeight = height;
+      stats.framesPushed++;
+      unawaited(
+        TextureChannel.pushFrameYuv(
+          textureId,
+          width: width,
+          height: height,
+          format: format,
+          y: y,
+          yStride: yStride,
+          u: u,
+          uStride: uStride,
+          v: v,
+          vStride: vStride,
+          uv: uv,
+          uvStride: uvStride,
+        ).catchError((_) {}),
+      );
+    } else {
+      stats.framesPacerDropped++;
+    }
+  }
+
   Future<void> _videoLoop() async {
     try {
       await _video.readExact(4); // codec id ('h264')
@@ -576,6 +719,10 @@ class ScrcpyStreamClient {
         final info = parseStreamPacketHeader(header);
         if (info.isSession) {
           stats.sessions++;
+          _gen++;
+          _inFlight = 0;
+          _shedding = false;
+          _worker?.flush();
           _pacer.reset();
           frameWidth = info.width;
           frameHeight = info.height;
@@ -593,31 +740,40 @@ class ScrcpyStreamClient {
           stats.framesSkippedPaused++;
           continue;
         }
+        if (_worker != null) {
+          // A config packet ends a shed: fresh SPS/PPS + IDR resyncs.
+          if (info.isConfig) _shedding = false;
+          if (_shedding) {
+            stats.framesShed++;
+            continue;
+          }
+          if (_inFlight >= kMaxDecodeInFlight) {
+            // Worker is behind: shed load. RESET_VIDEO restarts the
+            // encoder at a fresh IDR; packets drop until its config
+            // packet arrives. Stale in-flight replies die by generation.
+            _gen++;
+            _inFlight = 0;
+            _shedding = true;
+            _send(serializeResetVideo());
+            _worker.flush();
+            stats.framesShed++;
+            continue;
+          }
+          _inFlight++;
+          if (info.isConfig) {
+            _worker.sendConfig(payload, seq: _seq++, gen: _gen);
+          } else {
+            _worker.sendPacket(payload, seq: _seq++, gen: _gen);
+          }
+          continue;
+        }
+        final dec = _decoder!;
         final sw = Stopwatch()..start();
-        final frame = info.isConfig ? _decoder.sendConfig(payload) : _decoder.decode(payload);
+        final frame = info.isConfig ? dec.sendConfig(payload) : dec.decode(payload);
         sw.stop();
         stats.decodeMicros += sw.elapsedMicroseconds;
         if (frame != null) {
-          stats.framesDecoded++;
-          final now = DateTime.now();
-          stats.lastFrameAt = now;
-          frameWidth = frame.width;
-          frameHeight = frame.height;
-          if (frameSize.value.width != frame.width.toDouble() || frameSize.value.height != frame.height.toDouble()) {
-            frameSize.value = Size(frame.width.toDouble(), frame.height.toDouble());
-          }
-          final sizeChanged = frame.width != _lastPushedWidth || frame.height != _lastPushedHeight;
-          if (_pacer.shouldPush(now, force: sizeChanged)) {
-            _pacer.markPushed(now);
-            _lastPushedWidth = frame.width;
-            _lastPushedHeight = frame.height;
-            stats.framesPushed++;
-            unawaited(TextureChannel.pushFrame(textureId, frame.rgba, frame.width, frame.height)
-                .catchError((_) {}));
-            onFrame?.call(frame.rgba, frame.width, frame.height);
-          } else {
-            stats.framesPacerDropped++;
-          }
+          _handleDecodedFrame(frame.rgba, frame.width, frame.height);
         }
       }
     } catch (_) {
@@ -719,6 +875,10 @@ class ScrcpyStreamClient {
     _paused = value;
     stats.pauseCount++;
     if (!value) {
+      _gen++;
+      _inFlight = 0;
+      _shedding = false;
+      _worker?.flush();
       _send(serializeResetVideo());
       _pacer.reset();
       _lastPushedWidth = 0;
@@ -761,6 +921,10 @@ class ScrcpyStreamClient {
     } catch (_) {}
     try {
       _control.destroy();
+    } catch (_) {}
+    try {
+      await _workerSub?.cancel();
+      await _worker?.close();
     } catch (_) {}
     try {
       TextureChannel.dispose(textureId);

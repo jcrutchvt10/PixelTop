@@ -41,6 +41,9 @@ typedef _AvFrameAlloc = Pointer<Void> Function();
 typedef _AvFrameUnrefNative = Void Function(Pointer<Void> frame);
 typedef _AvFrameUnref = void Function(Pointer<Void> frame);
 
+typedef _AvcodecFlushBuffersNative = Void Function(Pointer<Void> ctx);
+typedef _AvcodecFlushBuffers = void Function(Pointer<Void> ctx);
+
 const int _kCodecIdH264 = 27;
 const int _kPixFmtNv12 = 23;
 // AV_PIX_FMT_YUV420P == 0
@@ -63,21 +66,39 @@ Uint8List yuv420ToRgba({
     final uOff = (row >> 1) * uStride;
     final vOff = (row >> 1) * vStride;
     var o = row * width * 4;
-    for (var x = 0; x < width; x++) {
-      final c = y[yOff + x] - 16;
+    var x = 0;
+    // Two pixels per chroma sample; chroma terms computed once per pair.
+    for (; x + 1 < width; x += 2) {
       final d = u[uOff + (x >> 1)] - 128;
       final e = v[vOff + (x >> 1)] - 128;
-      final r = (298 * c + 409 * e + 128) >> 8;
-      final g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-      final b = (298 * c + 516 * d + 128) >> 8;
-      out[o++] = r.clamp(0, 255);
-      out[o++] = g.clamp(0, 255);
-      out[o++] = b.clamp(0, 255);
+      final cb = 516 * d;
+      final cr = 409 * e;
+      final cg = -100 * d - 208 * e;
+      final c0 = y[yOff + x] - 16;
+      final c1 = y[yOff + x + 1] - 16;
+      out[o++] = _clamp8((298 * c0 + cr + 128) >> 8);
+      out[o++] = _clamp8((298 * c0 + cg + 128) >> 8);
+      out[o++] = _clamp8((298 * c0 + cb + 128) >> 8);
+      out[o++] = 255;
+      out[o++] = _clamp8((298 * c1 + cr + 128) >> 8);
+      out[o++] = _clamp8((298 * c1 + cg + 128) >> 8);
+      out[o++] = _clamp8((298 * c1 + cb + 128) >> 8);
+      out[o++] = 255;
+    }
+    if (x < width) {
+      final d = u[uOff + (x >> 1)] - 128;
+      final e = v[vOff + (x >> 1)] - 128;
+      final c = y[yOff + x] - 16;
+      out[o++] = _clamp8((298 * c + 409 * e + 128) >> 8);
+      out[o++] = _clamp8((298 * c - 100 * d - 208 * e + 128) >> 8);
+      out[o++] = _clamp8((298 * c + 516 * d + 128) >> 8);
       out[o++] = 255;
     }
   }
   return out;
 }
+
+int _clamp8(int v) => v < 0 ? 0 : (v > 255 ? 255 : v);
 
 /// De-interleave NV12 chroma into separate U/V planes (for [yuv420ToRgba]).
 ({Uint8List u, Uint8List v}) deinterleaveNv12(Uint8List uv, int uvStride, int width, int height) {
@@ -103,9 +124,39 @@ class DecodedFrame {
   final Uint8List rgba;
 }
 
+/// Raw YUV420 planes (format 0/13 planar, 23 NV12 packed UV), sent to
+/// the native texture provider which converts (+scales) on the raster
+/// thread — far cheaper than Dart conversion per frame.
+class YuvFrame {
+  const YuvFrame({
+    required this.width,
+    required this.height,
+    required this.format,
+    required this.y,
+    required this.yStride,
+    this.u,
+    this.uStride = 0,
+    this.v,
+    this.vStride = 0,
+    this.uv,
+    this.uvStride = 0,
+  });
+  final int width;
+  final int height;
+  final int format;
+  final int yStride;
+  final int uStride;
+  final int vStride;
+  final int uvStride;
+  final Uint8List y;
+  final Uint8List? u;
+  final Uint8List? v;
+  final Uint8List? uv;
+}
+
 class H264Decoder {
   H264Decoder._(this._ctx, this._pkt, this._frame, this._sendPacket, this._receiveFrame,
-      this._packetUnref, this._newPacket, this._frameUnref);
+      this._packetUnref, this._newPacket, this._frameUnref, this._flushBuffers);
 
   final Pointer<Void> _ctx;
   final Pointer<Void> _pkt;
@@ -115,6 +166,7 @@ class H264Decoder {
   final _AvPacketUnref _packetUnref;
   final _AvNewPacket _newPacket;
   final _AvFrameUnref _frameUnref;
+  final _AvcodecFlushBuffers _flushBuffers;
 
   static H264Decoder load(String engineDir) {
     String path(String dll) => engineDir.isEmpty ? dll : '$engineDir\\$dll';
@@ -142,6 +194,8 @@ class H264Decoder {
         .lookupFunction<_AvFrameAllocNative, _AvFrameAlloc>('av_frame_alloc');
     final frameUnref = DynamicLibrary.open(path('avutil-61.dll'))
         .lookupFunction<_AvFrameUnrefNative, _AvFrameUnref>('av_frame_unref');
+    final flushBuffers = avcodec.lookupFunction<_AvcodecFlushBuffersNative, _AvcodecFlushBuffers>(
+        'avcodec_flush_buffers');
 
     final codec = findDecoder(_kCodecIdH264);
     if (codec.address == 0) {
@@ -161,6 +215,7 @@ class H264Decoder {
       packetUnref,
       newPacket,
       frameUnref,
+      flushBuffers,
     );
   }
 
@@ -172,9 +227,7 @@ class H264Decoder {
     // read it as a raw address (Uint64 index 3) to avoid Pointer-element
     // typing quirks across SDK versions.
     final dataPtr = Pointer<Uint8>.fromAddress(_pkt.cast<Uint64>()[3]);
-    for (var i = 0; i < bytes.length; i++) {
-      dataPtr[i] = bytes[i];
-    }
+    dataPtr.asTypedList(bytes.length).setAll(0, bytes);
     _sendPacket(_ctx, _pkt);
   }
 
@@ -191,7 +244,50 @@ class H264Decoder {
     return _receive();
   }
 
+  /// YUV-plane variants (worker path): no Dart-side color conversion.
+  YuvFrame? sendConfigYuv(Uint8List config) {
+    _send(config);
+    return _receiveYuv();
+  }
+
+  YuvFrame? decodeYuv(Uint8List packet) {
+    _send(packet);
+    return _receiveYuv();
+  }
+
   DecodedFrame? _receive() {
+    final f = _receiveYuv();
+    if (f == null) return null;
+    final Uint8List u;
+    final Uint8List v;
+    final int uStride;
+    final int vStride;
+    if (f.format == _kPixFmtNv12) {
+      final split = deinterleaveNv12(f.uv!, f.uvStride, f.width, f.height);
+      u = split.u;
+      v = split.v;
+      uStride = (f.width + 1) >> 1;
+      vStride = uStride;
+    } else {
+      u = f.u!;
+      v = f.v!;
+      uStride = f.uStride;
+      vStride = f.vStride;
+    }
+    final rgba = yuv420ToRgba(
+      y: f.y,
+      yStride: f.yStride,
+      u: u,
+      uStride: uStride,
+      v: v,
+      vStride: vStride,
+      width: f.width,
+      height: f.height,
+    );
+    return DecodedFrame(f.width, f.height, rgba);
+  }
+
+  YuvFrame? _receiveYuv() {
     final rc = _receiveFrame(_ctx, _frame);
     if (rc < 0) {
       _frameUnref(_frame);
@@ -213,48 +309,45 @@ class H264Decoder {
       // Only planar YUV420P/J420P (0/13) and NV12 (23) are handled; anything
       // else (hwaccel formats) is skipped rather than misread.
       if (format != 0 && format != 13 && format != _kPixFmtNv12) return null;
-      Uint8List copyPlane(Pointer<Uint8> p, int len) {
-        final out = Uint8List(len);
-        for (var i = 0; i < len; i++) {
-          out[i] = p[i];
-        }
-        return out;
-      }
+      // Native memcpy via a typed view (a per-byte FFI loop cost
+      // milliseconds per plane at 1080p).
+      Uint8List copyPlane(Pointer<Uint8> p, int len) => Uint8List.fromList(p.asTypedList(len));
 
       final y = copyPlane(planePtr(0), yStride * height);
-      final Uint8List u;
-      final Uint8List v;
-      final int uStride;
-      final int convertedVStride;
       if (format == _kPixFmtNv12) {
         final uv = copyPlane(planePtr(1), uvStride * ((height + 1) >> 1));
-        final split = deinterleaveNv12(uv, uvStride, width, height);
-        u = split.u;
-        v = split.v;
-        uStride = (width + 1) >> 1;
-        convertedVStride = uStride;
-      } else {
-        // YUV420P (planar) — the usual MediaCodec encoder output.
-        u = copyPlane(planePtr(1), uvStride * ((height + 1) >> 1));
-        v = copyPlane(planePtr(2), vStride * ((height + 1) >> 1));
-        uStride = uvStride;
-        convertedVStride = vStride;
+        return YuvFrame(
+          width: width,
+          height: height,
+          format: format,
+          y: y,
+          yStride: yStride,
+          uv: uv,
+          uvStride: uvStride,
+        );
       }
-      final rgba = yuv420ToRgba(
+      // YUV420P (planar) — the usual MediaCodec encoder output.
+      final u = copyPlane(planePtr(1), uvStride * ((height + 1) >> 1));
+      final v = copyPlane(planePtr(2), vStride * ((height + 1) >> 1));
+      return YuvFrame(
+        width: width,
+        height: height,
+        format: format,
         y: y,
         yStride: yStride,
         u: u,
-        uStride: uStride,
+        uStride: uvStride,
         v: v,
-        vStride: convertedVStride,
-        width: width,
-        height: height,
+        vStride: vStride,
       );
-      return DecodedFrame(width, height, rgba);
     } finally {
       _frameUnref(_frame);
     }
   }
+
+  /// Drop all buffered frames (used after RESET_VIDEO resync so the next
+  /// IDR decodes into a clean decoder state).
+  void flush() => _flushBuffers(_ctx);
 
   void close() {
     _packetUnref(_pkt);

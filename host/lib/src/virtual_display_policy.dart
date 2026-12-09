@@ -176,12 +176,34 @@ class VirtualDisplayPolicy {
   /// Applies the per-display windowing setup. Idempotent: repeats with the
   /// same parameters cost no adb round-trips. Geometry (size) is owned by the
   /// engine's `--flex-display`, so it is intentionally not written here.
+  /// True when a `pm dump` excerpt requests a portrait orientation.
+  /// Such apps lay out badly when forced into a landscape VD (clipped /
+  /// giant text), so the host gives them a portrait VD instead.
+  static bool isPortraitLockedOrientation(String dump, {String? package}) {
+    const portrait = {'PORTRAIT', 'SENSOR_PORTRAIT', 'USER_PORTRAIT', 'REVERSE_PORTRAIT'};
+    final re = RegExp(r'requestedOrientation=SCREEN_ORIENTATION_(\w+)');
+    bool anyPortrait(String text) => re.allMatches(text).any((m) => portrait.contains(m.group(1)));
+    if (package == null) return anyPortrait(dump);
+    // Scope to each ActivityRecord block for this package: the FIRST
+    // requestedOrientation after a packageName= line is that record's own
+    // request (later matches belong to other activities/apps).
+    var idx = dump.indexOf('packageName=$package');
+    while (idx >= 0) {
+      final end = idx + 8000 < dump.length ? idx + 8000 : dump.length;
+      final m = re.firstMatch(dump.substring(idx, end));
+      if (m != null && portrait.contains(m.group(1))) return true;
+      idx = dump.indexOf('packageName=$package', idx + 1);
+    }
+    return false;
+  }
+
   Future<void> applyVirtualDisplay(
     String deviceId,
     int displayId, {
     int? width,
     int? height,
     int density = 160,
+    int Function()? densityNow,
   }) async {
     final key = '$deviceId|$displayId|$density';
     if (_lastAppliedDisplaySetup[key] == true) return;
@@ -189,7 +211,10 @@ class VirtualDisplayPolicy {
     await _tryShell(deviceId, 'wm set-display-windowing-mode -d $displayId 1');
     await _tryShell(deviceId, 'wm set-ignore-orientation-request -d $displayId true');
     await _tryShell(deviceId, 'wm user-rotation -d $displayId free');
-    await _tryShell(deviceId, 'wm density $density -d $displayId');
+    // Evaluated here (not on entry): a layer commit may have re-fit Auto
+    // density while the setup shells above were in flight.
+    final effectiveDensity = densityNow?.call() ?? density;
+    await _tryShell(deviceId, 'wm density $effectiveDensity -d $displayId');
   }
 
   final _lastAppliedDisplaySetup = <String, bool>{};
