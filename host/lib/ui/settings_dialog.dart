@@ -704,16 +704,31 @@ class _SettingsDialogState extends State<SettingsDialog> {
             style: TextStyle(fontSize: 12, color: Colors.white60),
           ),
           const SizedBox(height: 10),
+          const Text(
+            'Auto keeps ~1280 logical px wide and re-applies density live on window resize: small windows shrink the UI (more fits), large windows grow it.',
+            style: TextStyle(fontSize: 12, color: Colors.white60),
+          ),
+          const SizedBox(height: 10),
           SegmentedButton<int>(
             segments: const [
               ButtonSegment(value: DesktopSettingsService.densityMatchPhone, label: Text('Match phone')),
+              ButtonSegment(value: DesktopSettingsService.densityAuto, label: Text('Auto')),
+              ButtonSegment(value: 120, label: Text('75%')),
               ButtonSegment(value: 160, label: Text('100%')),
               ButtonSegment(value: 240, label: Text('150%')),
               ButtonSegment(value: 320, label: Text('200%')),
               ButtonSegment(value: 480, label: Text('300%')),
             ],
             selected: {
-              const {DesktopSettingsService.densityMatchPhone, 160, 240, 320, 480}.contains(settings.displayDensity)
+              const {
+                DesktopSettingsService.densityMatchPhone,
+                DesktopSettingsService.densityAuto,
+                120,
+                160,
+                240,
+                320,
+                480,
+              }.contains(settings.displayDensity)
                   ? settings.displayDensity
                   : DesktopSettingsService.densityMatchPhone,
             },

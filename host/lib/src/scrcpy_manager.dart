@@ -49,6 +49,10 @@ class RunningWindow {
   /// instead of reparenting an SDL window.
   int? textureId;
   ScrcpyStreamClient? streamClient;
+
+  /// Density last applied to this window's VD (launch or `wm density`);
+  /// Auto-density hysteresis compares against it.
+  int? appliedDensity;
 }
 
 class ScrcpyManager {
@@ -137,12 +141,33 @@ class ScrcpyManager {
     return value + package;
   }
 
+  /// Encoder fps cap for new launches: refresh rate of the monitor the host
+  /// window sits on (saved placement monitor first, then live host window),
+  /// clamped 30..240, default 60. Laptop panels typically report 60,
+  /// high-refresh secondaries 144+.
+  static int hostRefreshFps() {
+    try {
+      final s = DesktopSettingsService.instance;
+      var r = 0;
+      if (s.hostWinMonitor.isNotEmpty) {
+        r = Win32WindowService.refreshRateForDevice(s.hostWinMonitor);
+      }
+      if (r <= 0) {
+        final host = Win32WindowService.findHostWindow();
+        if (host != null) r = Win32WindowService.refreshRateForWindow(host);
+      }
+      if (r > 0) return r.clamp(30, 240);
+    } catch (_) {}
+    return 60;
+  }
+
   EngineLaunchSpec specForApp(
     String deviceId,
     String package, {
     bool forceStop = false,
     bool multiInstance = false,
     int? densityOverride,
+    int? maxFpsOverride,
     DesktopSettingsService? settingsOverride,
     String? imePolicyOverride,
     bool? audioEnabledOverride,
@@ -153,7 +178,7 @@ class ScrcpyManager {
     final s = settingsOverride ?? DesktopSettingsService.instance;
     final width = s.displayWidth.clamp(640, 3840);
     final height = s.displayHeight.clamp(480, 2160);
-    final density = (densityOverride ?? s.resolvedDensity()).clamp(120, 640);
+    final density = (densityOverride ?? s.resolvedDensity(vdWidthPx: width)).clamp(120, 640);
     return EngineLaunchSpec(
       title: 'AndroidDesktop|$package',
       args: [
@@ -169,7 +194,7 @@ class ScrcpyManager {
         '--render-fit=${s.scrcpyRenderFit}',
         '--display-ime-policy=${imePolicyOverride ?? s.imePolicy}',
         '--video-codec=${s.videoCodec}',
-        '--max-fps=60',
+        '--max-fps=${maxFpsOverride ?? (settingsOverride == null ? hostRefreshFps() : 60)}',
         '-b', _resolveBitrate(s, width, height),
         if ((audioEnabledOverride ?? s.audioEnabled)) ...[
           '--audio-buffer=50',
@@ -263,7 +288,7 @@ class ScrcpyManager {
         final s = DesktopSettingsService.instance;
         final width = s.displayWidth.clamp(640, 3840);
         final height = s.displayHeight.clamp(480, 2160);
-        final density = (densityOverride ?? s.resolvedDensity()).clamp(120, 640);
+        final density = (densityOverride ?? s.resolvedDensity(vdWidthPx: width)).clamp(120, 640);
         final textureId = await TextureChannel.create();
 
         Future<String> runAdb(List<String> args) async {
@@ -295,6 +320,7 @@ class ScrcpyManager {
           displayHeight: height,
           density: density,
           bitrate: _resolveBitrate(s, width, height),
+          maxFps: hostRefreshFps(),
           imePolicy: imePolicyOverride ?? s.imePolicy,
           onLog: handleLog,
         );
@@ -309,10 +335,11 @@ class ScrcpyManager {
           textureId: textureId,
           streamClient: client,
         );
+        running.appliedDensity = density;
         created = running;
         _windows[id] = running;
         Win32Job.instance.assignChild(client.serverProcess.pid);
-        _appendLog('> texture-stream $package scid=${client.scid.toRadixString(16).padLeft(8, '0')} texture=$textureId');
+        _appendLog('> texture-stream $package scid=${client.scid.toRadixString(16).padLeft(8, '0')} texture=$textureId fps=${client.maxFps} density=$density');
         unawaited(client.serverProcess.exitCode.then((code) {
           running.exitCode = code;
           _appendLog('[$package] exited with code $code');

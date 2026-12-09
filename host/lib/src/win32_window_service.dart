@@ -98,6 +98,7 @@ class Win32WindowService {
   static final _monitorFromWindow = _user32.lookupFunction<_MonitorFromWindowNative, _MonitorFromWindow>('MonitorFromWindow');
   static final _getMonitorInfo = _user32.lookupFunction<_GetMonitorInfoNative, _GetMonitorInfo>('GetMonitorInfoW');
   static final _enumDisplayMonitors = _user32.lookupFunction<_EnumDisplayMonitorsNative, _EnumDisplayMonitors>('EnumDisplayMonitors');
+  static final _enumDisplaySettings = _user32.lookupFunction<_EnumDisplaySettingsNative, _EnumDisplaySettings>('EnumDisplaySettingsW');
 
   static int _enumTargetProcessId = 0;
   static final List<int> _matchedWindows = [];
@@ -487,6 +488,37 @@ class Win32WindowService {
     }
   }
 
+  /// Current refresh rate (Hz) of the monitor with this device name
+  /// (e.g. `\\.\DISPLAY2`), or 0 when unavailable. Reads dmDisplayFrequency
+  /// (byte offset 184 in DEVMODEW) from a raw 220-byte buffer — only the
+  /// fields up to dmDisplayFrequency must be laid out correctly.
+  static int refreshRateForDevice(String device) {
+    if (!isSupported || device.isEmpty) return 0;
+    final name = ffi.calloc<Uint16>(device.length + 1);
+    final devMode = ffi.calloc<Uint8>(220);
+    try {
+      for (var i = 0; i < device.length; i++) {
+        name[i] = device.codeUnitAt(i);
+      }
+      name[device.length] = 0;
+      (devMode.cast<Uint16>() + 34).value = 220; // dmSize
+      // ENUM_CURRENT_SETTINGS (-1) as DWORD.
+      if (!_enumDisplaySettings(name, 0xFFFFFFFF, devMode)) return 0;
+      return (devMode.cast<Uint32>() + 46).value; // dmDisplayFrequency
+    } catch (_) {
+      return 0;
+    } finally {
+      ffi.calloc.free(name);
+      ffi.calloc.free(devMode);
+    }
+  }
+
+  /// Refresh rate of the monitor hosting [hwnd], or 0 when unavailable.
+  static int refreshRateForWindow(int hwnd) {
+    if (!isSupported || hwnd == 0) return 0;
+    return refreshRateForDevice(monitorDeviceForWindow(hwnd));
+  }
+
   /// Move/resize any window (used to restore the host window itself).
   static bool moveTopLevelWindow(int hwnd, int x, int y, int width, int height) {
     if (!isSupported || hwnd == 0) return false;
@@ -658,6 +690,8 @@ typedef _GetMonitorInfo = bool Function(int hMonitor, Pointer<_MonitorInfoEx> lp
 typedef _MonitorEnumProcNative = Bool Function(IntPtr hMonitor, IntPtr hdcMonitor, Pointer<_Rect> lprcMonitor, IntPtr dwData);
 typedef _EnumDisplayMonitorsNative = Bool Function(IntPtr hdc, Pointer<_Rect> lprcClip, Pointer<NativeFunction<_MonitorEnumProcNative>> lpfnEnum, IntPtr dwData);
 typedef _EnumDisplayMonitors = bool Function(int hdc, Pointer<_Rect> lprcClip, Pointer<NativeFunction<_MonitorEnumProcNative>> lpfnEnum, int dwData);
+typedef _EnumDisplaySettingsNative = Bool Function(Pointer<Uint16> lpszDeviceName, Uint32 iModeNum, Pointer<Uint8> lpDevMode);
+typedef _EnumDisplaySettings = bool Function(Pointer<Uint16> lpszDeviceName, int iModeNum, Pointer<Uint8> lpDevMode);
 
 typedef _ShowWindowNative = Int32 Function(IntPtr hWnd, Int32 nCmdShow);
 typedef _ShowWindow = int Function(int hWnd, int nCmdShow);

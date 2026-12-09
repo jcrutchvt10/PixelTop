@@ -12,4 +12,18 @@ void main() {
     expect(a, matches(RegExp(r'^[0-9a-f]{32}$')));
     expect(generateAuthToken(Random(43)), isNot(a));
   });
+
+  group('autoFitDensity', () {
+    test('targets ~1280 logical px wide', () {
+      expect(autoFitDensity(1920), 240);
+      expect(autoFitDensity(1280), 160);
+      expect(autoFitDensity(1024), 128);
+    });
+
+    test('clamps to 120..480', () {
+      expect(autoFitDensity(640), 120);
+      expect(autoFitDensity(3840), 480);
+      expect(autoFitDensity(0), 160);
+    });
+  });
 }

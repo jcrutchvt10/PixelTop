@@ -26,12 +26,24 @@ String generateAuthToken([math.Random? random]) {
   return List.generate(16, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
 }
 
+/// Density for Auto mode: keeps the VD at ~1280 logical px wide regardless
+/// of its pixel width, so small windows shrink the UI (more fits) and large
+/// windows grow it (same content, bigger). Pure — unit-tested.
+int autoFitDensity(int vdWidthPx) {
+  if (vdWidthPx <= 0) return 160;
+  return (vdWidthPx * 160 / 1280).round().clamp(120, 480);
+}
+
 class DesktopSettingsService extends ChangeNotifier {
   DesktopSettingsService._();
   static final instance = DesktopSettingsService._();
 
   /// Sentinel for "match the connected phone's primary display density".
   static const int densityMatchPhone = 0;
+
+  /// Sentinel: density auto-fits the VD width (~1280 logical px), applied
+  /// live on resize via `wm density` (see DexController.applyAutoDensity).
+  static const int densityAuto = -1;
 
   WallpaperPreset wallpaperPreset = WallpaperPreset.teal;
   String? customImagePath;
@@ -85,7 +97,10 @@ class DesktopSettingsService extends ChangeNotifier {
   /// [displayDensity] is [densityMatchPhone] (`0`), uses the connected phone's
   /// primary display density (falling back to 320 dpi if unknown) so apps
   /// sized against Display 0 metrics (e.g. React Native) do not clip text.
-  int resolvedDensity({int? deviceDensity}) {
+  int resolvedDensity({int? deviceDensity, int? vdWidthPx}) {
+    if (displayDensity == densityAuto) {
+      return vdWidthPx != null ? autoFitDensity(vdWidthPx) : 320;
+    }
     if (displayDensity == densityMatchPhone) {
       return (deviceDensity ?? 320).clamp(120, 640);
     }

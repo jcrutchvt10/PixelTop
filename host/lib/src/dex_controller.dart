@@ -623,8 +623,12 @@ class DexController extends ChangeNotifier {
     });
   }
 
-  int get effectiveDisplayDensity =>
-      DesktopSettingsService.instance.resolvedDensity(deviceDensity: selected?.displayDensity);
+  int get effectiveDisplayDensity {
+    final s = DesktopSettingsService.instance;
+    // Auto resolves against the configured VD width here; resize commits
+    // refine per-window via applyAutoDensity.
+    return s.resolvedDensity(deviceDensity: selected?.displayDensity, vdWidthPx: s.displayWidth);
+  }
 
   Future<void> launchPackage(String package, {bool forceStop = false, bool multiInstance = false}) async {
     final device = selected;
@@ -744,6 +748,27 @@ class DexController extends ChangeNotifier {
 
   /// Applies the current [effectiveDisplayDensity] immediately to all open
   /// virtual displays that have reported a display id.
+  /// Auto density: keep ~1280 logical px wide as cards resize. Applied live
+  /// via `wm density` on resize commit only (never per drag frame), with
+  /// 4-dpi hysteresis. No-op unless Settings density is Auto.
+  Future<void> applyAutoDensity(RunningWindow window, int widthPx) async {
+    final s = DesktopSettingsService.instance;
+    if (s.displayDensity != DesktopSettingsService.densityAuto) return;
+    final displayId = window.virtualDisplayId;
+    final device = selected?.device;
+    if (displayId == null || device == null || widthPx <= 0) return;
+    final density = autoFitDensity(widthPx);
+    final applied = window.appliedDensity;
+    if (applied != null && (density - applied).abs() < 4) return;
+    window.appliedDensity = density;
+    try {
+      await adb.shellOrRoot(device.id, 'wm density $density -d $displayId');
+      _scrcpy?.appendExternalLog('auto-density ${density}dpi @${widthPx}px -> display $displayId');
+    } catch (e) {
+      _scrcpy?.appendExternalLog('auto-density FAILED for display $displayId: $e');
+    }
+  }
+
   Future<void> applyDensityToOpenWindows() async {
     final device = selected?.device;
     if (device == null) return;
@@ -753,6 +778,7 @@ class DexController extends ChangeNotifier {
       if (displayId == null) continue;
       try {
         await adb.shellOrRoot(device.id, 'wm density $density -d $displayId');
+        window.appliedDensity = density;
       } catch (e) {
         _scrcpy?.appendExternalLog('windowing: FAILED `wm density $density -d $displayId`: $e');
       }

@@ -266,8 +266,10 @@ typedef FrameCallback = void Function(Uint8List rgba, int width, int height);
 class FramePacer {
   FramePacer({this.minInterval = const Duration(microseconds: 16667)});
 
-  final Duration minInterval;
+  Duration minInterval;
   DateTime? _lastPush;
+
+  void setMinInterval(Duration interval) => minInterval = interval;
 
   bool shouldPush(DateTime now, {bool force = false}) {
     if (force || _lastPush == null) return true;
@@ -291,6 +293,8 @@ class StreamStats {
   int framesSkippedPaused = 0;
   int decodeMicros = 0;
   int pauseCount = 0;
+  int targetFps = 60;
+  int maxFps = 60;
   int touchCount = 0;
   int scrollCount = 0;
   int keyCount = 0;
@@ -305,7 +309,7 @@ class StreamStats {
     return 'stream stats:\n'
         '  sessions=$sessions config=$configPackets packets=$packetsReceived\n'
         '  decoded=$framesDecoded pushed=$framesPushed pacerDropped=$framesPacerDropped skippedPaused=$framesSkippedPaused\n'
-        '  avgDecode=${avgDecodeMs.toStringAsFixed(2)}ms pauses=$pauseCount\n'
+        '  avgDecode=${avgDecodeMs.toStringAsFixed(2)}ms pauses=$pauseCount fps target=$targetFps encodeCap=$maxFps\n'
         '  input touch=$touchCount scroll=$scrollCount keys=$keyCount text=$textCount\n'
         '  lastFrame=${fmt(lastFrameAt)} lastInput=${fmt(lastInputAt)}';
   }
@@ -322,6 +326,7 @@ class ScrcpyStreamClient {
     required this._decoder,
     required this._runAdb,
     required this.textureId,
+    required this.maxFps,
     this.onFrame,
     this.onSizeChanged,
     this.onLog,
@@ -337,6 +342,9 @@ class ScrcpyStreamClient {
   /// Flutter texture this client's frames are pushed to (created eagerly
   /// by the manager before start, so the layer can build immediately).
   final int textureId;
+
+  /// Encoder cap chosen at launch from the host monitor's refresh rate.
+  final int maxFps;
 
   final _Conn _video;
   final Socket _control;
@@ -379,6 +387,7 @@ class ScrcpyStreamClient {
     required int displayHeight,
     required int density,
     required String bitrate,
+    required int maxFps,
     required String imePolicy,
     FrameCallback? onFrame,
     void Function(int width, int height)? onSizeChanged,
@@ -408,7 +417,7 @@ class ScrcpyStreamClient {
       'video_bit_rate=${_bitrateToBps(bitrate)}',
       'audio=false',
       'video_codec=h264',
-      'max_fps=60',
+      'max_fps=$maxFps',
       'clipboard_autosync=false',
       'new_display=${displayWidth}x$displayHeight/$density',
       'flex_display=true',
@@ -467,12 +476,14 @@ class ScrcpyStreamClient {
         decoder: decoder,
         runAdb: runAdb,
         textureId: textureId,
+        maxFps: maxFps,
         onFrame: onFrame,
         onSizeChanged: onSizeChanged,
         onLog: onLog,
         onDisconnected: onDisconnected,
       );
       client.deviceName = deviceName;
+      client.stats.maxFps = maxFps;
       client._send(serializeStartApp(startAppValue));
       unawaited(client._videoLoop());
       unawaited(client._controlDrain());
@@ -655,6 +666,17 @@ class ScrcpyStreamClient {
       _lastPushedWidth = 0;
       _lastPushedHeight = 0;
     }
+  }
+
+  /// Adapt push cadence to the host monitor's refresh (60 Hz laptop,
+  /// 144 Hz secondary). The encoder cap ([maxFps]) is fixed at launch;
+  /// this only throttles pushes, so moving to a slower monitor drops
+  /// cadence cleanly and moving to a faster one never exceeds the encode.
+  void setTargetFps(int fps) {
+    final clamped = fps.clamp(24, 240).toInt();
+    if (stats.targetFps == clamped) return;
+    stats.targetFps = clamped;
+    _pacer.setMinInterval(Duration(microseconds: (1000000 / clamped).round()));
   }
 
   void resizeDisplay(int width, int height) {

@@ -134,6 +134,15 @@ void main() {
       p.reset();
       expect(p.shouldPush(t0), isTrue);
     });
+
+    test('setMinInterval adapts cadence (60 Hz -> 144 Hz monitor)', () {
+      final p = FramePacer(); // default ~16.7ms (60 Hz)
+      final t0 = DateTime(2026, 1, 1, 12);
+      p.markPushed(t0);
+      expect(p.shouldPush(t0.add(const Duration(microseconds: 8000))), isFalse);
+      p.setMinInterval(const Duration(microseconds: 6944)); // ~144 Hz
+      expect(p.shouldPush(t0.add(const Duration(microseconds: 8000))), isTrue);
+    });
   });
 
   group('StreamStats', () {

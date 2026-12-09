@@ -139,6 +139,8 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   bool _placementRestored = false;
   ({int x, int y, int width, int height})? _lastHostRect;
   DateTime? _lastPlacementSave;
+  int _lastHostFps = 0;
+  DateTime? _lastFpsCheckAt;
   bool _placementDirty = false;
 
   DexController get controller => widget.controller;
@@ -318,11 +320,29 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   /// socket but nothing decodes. Runs on the 750 ms retry tick.
   void _syncTexturePauses(List<RunningWindow> windows) {
     final hostIconic = Win32WindowService.hostIsIconic();
+    final fps = _hostRefreshFpsCached();
     for (final window in windows) {
       final client = window.streamClient;
       if (client == null) continue;
       client.setPaused(hostIconic || _hidden[window.id] == true || _overlaysOpen);
+      if (fps > 0) client.setTargetFps(fps);
     }
+  }
+
+  /// Host monitor refresh (60 Hz laptop, 144 Hz secondary, ...), cached for
+  /// 5 s so the 750 ms tick does not re-query EnumDisplaySettingsW twice a
+  /// second. Push cadence follows it; the encoder cap stays launch-time.
+  int _hostRefreshFpsCached() {
+    final now = DateTime.now();
+    final at = _lastFpsCheckAt;
+    if (at != null && _lastHostFps > 0 && now.difference(at) < const Duration(seconds: 5)) {
+      return _lastHostFps;
+    }
+    _lastFpsCheckAt = now;
+    final host = Win32WindowService.findHostWindow();
+    final r = host != null ? Win32WindowService.refreshRateForWindow(host) : 0;
+    if (r > 0) _lastHostFps = r.clamp(30, 240);
+    return _lastHostFps;
   }
 
   bool _syncLayerState(List<RunningWindow> windows) {
@@ -472,6 +492,11 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   }
 
   void _moveNative(RunningWindow window, WindowBounds bounds, {bool interactive = true}) {
+    if (!interactive) {
+      // Resize commit point (both modes): Auto density re-fits logical
+      // width to the new card size via live `wm density`.
+      controller.applyAutoDensity(window, _toPhysical(bounds, context).width);
+    }
     if (window.streamClient != null) {
       // Texture mode: virtual display follows the card on commit only
       // (one RESIZE_DISPLAY per drag, mirroring the embedded WM_SIZE rule).
