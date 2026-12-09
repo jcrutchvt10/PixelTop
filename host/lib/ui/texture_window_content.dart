@@ -7,6 +7,18 @@ import 'package:flutter/services.dart';
 import '../src/desktop_settings_service.dart';
 import '../src/stream/scrcpy_stream_client.dart';
 
+/// The printable text a key event should type into the Android app, or
+/// null when the event is not a single printable character. Prefers the
+/// event's composed [character] (modifier-aware: Shift+8 -> '*'); falls
+/// back to the unshifted [keyLabel] only when no character was composed.
+/// Multi-character compositions (dead keys/IME) return null.
+String? printableTextForKey({required String? character, required String keyLabel}) {
+  if (character != null && character.isNotEmpty) {
+    return character.length == 1 ? character : null;
+  }
+  return keyLabel.length == 1 ? keyLabel : null;
+}
+
 /// Phase-3 texture-mode window content: a Flutter [Texture] fed by an
 /// in-process scrcpy stream client, with touch/scroll/keyboard injection
 /// over the scrcpy control socket (display-targeted).
@@ -76,13 +88,21 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     final kb = HardwareKeyboard.instance;
-    final label = event.logicalKey.keyLabel;
     final isRepeat = event is KeyRepeatEvent;
     // Printable characters go as text so shifted punctuation and unicode
     // are correct on the device (device-side injectChar handles '*').
-    if (label.length == 1 && !kb.isControlPressed && !kb.isAltPressed && !kb.isMetaPressed) {
-      if (event is KeyDownEvent && !isRepeat) {
-        _client.injectText(label);
+    // Use event.character, NOT keyLabel: keyLabel is the unshifted legend
+    // ('8' for digit8 even with Shift held), while character reflects the
+    // modifier/layout state ('*', uppercase letters, non-US glyphs).
+    final String? character = switch (event) {
+      KeyDownEvent e => e.character,
+      KeyRepeatEvent e => e.character,
+      _ => null,
+    };
+    final text = printableTextForKey(character: character, keyLabel: event.logicalKey.keyLabel);
+    if (text != null && !kb.isControlPressed && !kb.isAltPressed && !kb.isMetaPressed) {
+      if (event is KeyDownEvent || isRepeat) {
+        _client.injectText(text);
       }
       return KeyEventResult.handled;
     }

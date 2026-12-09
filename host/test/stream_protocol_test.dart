@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:androidex_host/src/stream/h264_decoder.dart';
 import 'package:androidex_host/src/stream/scrcpy_stream_client.dart';
+import 'package:androidex_host/ui/texture_window_content.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -142,6 +143,26 @@ void main() {
       expect(p.shouldPush(t0.add(const Duration(microseconds: 8000))), isFalse);
       p.setMinInterval(const Duration(microseconds: 6944)); // ~144 Hz
       expect(p.shouldPush(t0.add(const Duration(microseconds: 8000))), isTrue);
+    });
+  });
+
+  group('printableTextForKey', () {
+    test('shifted digit uses composed character, not the unshifted label', () {
+      // Regression: Shift+8 typed '8' because keyLabel ('8') was sent as
+      // text instead of event.character ('*').
+      expect(printableTextForKey(character: '*', keyLabel: '8'), '*');
+      expect(printableTextForKey(character: '!', keyLabel: '1'), '!');
+      expect(printableTextForKey(character: 'A', keyLabel: 'a'), 'A');
+    });
+
+    test('falls back to label when no character composed', () {
+      expect(printableTextForKey(character: null, keyLabel: '8'), '8');
+      expect(printableTextForKey(character: '', keyLabel: 'x'), 'x');
+    });
+
+    test('non-printable / composition returns null', () {
+      expect(printableTextForKey(character: null, keyLabel: 'Shift'), isNull);
+      expect(printableTextForKey(character: 'ab', keyLabel: 'a'), isNull);
     });
   });
 
