@@ -38,6 +38,10 @@ class DesktopSettingsService extends ChangeNotifier {
   bool restorePreviousSession = false;
   String companionAuthToken = '';
   String imePolicy = 'hide';
+  /// App-window rendering: 'embedded' (native scrcpy SDL windows reparented
+  /// into the shell, default) or 'texture' (Phase-3 in-process stream
+  /// decode into Flutter textures, experimental).
+  String renderMode = 'embedded';
   /// Mirror the phone view-only by default: injecting input on display 0
   /// competes with whoever is physically using the phone.
   bool mirrorViewOnly = true;
@@ -137,6 +141,7 @@ class DesktopSettingsService extends ChangeNotifier {
         hostWinW = (json['hostWinW'] as num?)?.toInt() ?? 0;
         hostWinH = (json['hostWinH'] as num?)?.toInt() ?? 0;
         focusHintDismissed = json['focusHintDismissed'] == true;
+        renderMode = json['renderMode']?.toString() == 'texture' ? 'texture' : 'embedded';
       }
     } catch (_) {}
     notifyListeners();
@@ -166,6 +171,7 @@ class DesktopSettingsService extends ChangeNotifier {
     int? hostWinW,
     int? hostWinH,
     bool? focusHintDismissed,
+    String? renderMode,
   }) async {
     if (preset != null) wallpaperPreset = preset;
     if (customPath != null) customImagePath = customPath;
@@ -190,6 +196,7 @@ class DesktopSettingsService extends ChangeNotifier {
     if (hostWinW != null) this.hostWinW = hostWinW;
     if (hostWinH != null) this.hostWinH = hostWinH;
     if (focusHintDismissed != null) this.focusHintDismissed = focusHintDismissed;
+    if (renderMode != null && (renderMode == 'embedded' || renderMode == 'texture')) this.renderMode = renderMode;
 
     notifyListeners();
     try {
@@ -222,6 +229,7 @@ class DesktopSettingsService extends ChangeNotifier {
         'hostWinW': this.hostWinW,
         'hostWinH': this.hostWinH,
         'focusHintDismissed': this.focusHintDismissed,
+        'renderMode': this.renderMode,
       };
       await f.writeAsString(const JsonEncoder.withIndent('  ').convert(map));
     } catch (_) {}

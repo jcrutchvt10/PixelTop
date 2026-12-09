@@ -3,6 +3,8 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'stream/scrcpy_stream_client.dart';
+import 'stream/texture_channel.dart';
 import 'win32_job.dart';
 import 'win32_window_service.dart';
 import 'desktop_settings_service.dart';
@@ -16,7 +18,16 @@ class EngineLaunchSpec {
 }
 
 class RunningWindow {
-  RunningWindow({required this.id, required this.title, required this.package, required this.process, required this.startedAt, required this.deviceId});
+  RunningWindow({
+    required this.id,
+    required this.title,
+    required this.package,
+    required this.process,
+    required this.startedAt,
+    required this.deviceId,
+    this.textureId,
+    this.streamClient,
+  });
   final String id;
   final String title;
   final String? package;
@@ -32,12 +43,22 @@ class RunningWindow {
   /// Native HWND once the window layer has embedded this scrcpy process.
   /// Used for graceful WM_CLOSE teardown; null until embedded.
   int? hwnd;
+
+  /// Phase-3 texture mode: Flutter texture + in-process stream client.
+  /// Null in embedded mode; when set, the window layer renders a Texture
+  /// instead of reparenting an SDL window.
+  int? textureId;
+  ScrcpyStreamClient? streamClient;
 }
 
 class ScrcpyManager {
   ScrcpyManager({required this.engine, this.onWindowExited, this.onDisplayCreated});
 
   final EngineInfo engine;
+
+  /// adb executable path for texture-mode launches (set by DexController,
+  /// which owns AdbClient). Null disables texture mode.
+  String? adbExePath;
   final void Function(String id)? onWindowExited;
   final void Function(RunningWindow window, int displayId)? onDisplayCreated;
 
@@ -195,20 +216,119 @@ class ScrcpyManager {
     int? densityOverride,
     String? imePolicyOverride,
     bool? audioEnabledOverride,
-  }) =>
-      _launch(
-        specForApp(
-          deviceId,
-          package,
-          forceStop: forceStop,
-          multiInstance: multiInstance,
-          densityOverride: densityOverride,
-          imePolicyOverride: imePolicyOverride,
-          audioEnabledOverride: audioEnabledOverride,
-        ),
-        deviceId: deviceId,
-        package: package,
+    bool useTexture = false,
+  }) {
+    if (useTexture && adbExePath != null) {
+      return _launchTexture(
+        deviceId,
+        package,
+        forceStop: forceStop,
+        multiInstance: multiInstance,
+        densityOverride: densityOverride,
+        imePolicyOverride: imePolicyOverride,
+        audioEnabledOverride: audioEnabledOverride,
       );
+    }
+    return _launch(
+      specForApp(
+        deviceId,
+        package,
+        forceStop: forceStop,
+        multiInstance: multiInstance,
+        densityOverride: densityOverride,
+        imePolicyOverride: imePolicyOverride,
+        audioEnabledOverride: audioEnabledOverride,
+      ),
+      deviceId: deviceId,
+      package: package,
+    );
+  }
+
+  /// Phase-3 launch: no scrcpy.exe — the Dart stream client talks to
+  /// scrcpy-server directly and frames land in a Flutter texture.
+  Future<RunningWindow> _launchTexture(
+    String deviceId,
+    String package, {
+    bool forceStop = false,
+    bool multiInstance = false,
+    int? densityOverride,
+    String? imePolicyOverride,
+    bool? audioEnabledOverride,
+  }) {
+    final completer = Completer<RunningWindow>();
+    _launchQueue = _launchQueue.then((_) async {
+      RunningWindow? created;
+      try {
+        final adbExe = adbExePath!;
+        final s = DesktopSettingsService.instance;
+        final width = s.displayWidth.clamp(640, 3840);
+        final height = s.displayHeight.clamp(480, 2160);
+        final density = (densityOverride ?? s.resolvedDensity()).clamp(120, 640);
+        final textureId = await TextureChannel.create();
+
+        Future<String> runAdb(List<String> args) async {
+          final res = await Process.run(adbExe, args);
+          if (res.exitCode != 0) {
+            throw StateError('adb ${args.join(' ')} failed (${res.exitCode}): ${res.stderr}');
+          }
+          return res.stdout.toString();
+        }
+
+        void handleLog(String line) {
+          _appendLog(line);
+          final did = VirtualDisplayPolicy.parseDisplayId(line);
+          final r = created;
+          if (did != null && r != null) {
+            r.virtualDisplayId = did;
+            onDisplayCreated?.call(r, did);
+          }
+        }
+
+        final client = await ScrcpyStreamClient.start(
+          adbExe: adbExe,
+          runAdb: runAdb,
+          deviceId: deviceId,
+          engineDir: engine.directory,
+          textureId: textureId,
+          startAppValue: _startAppValue(package, forceStop: forceStop, multiInstance: multiInstance),
+          displayWidth: width,
+          displayHeight: height,
+          density: density,
+          bitrate: _resolveBitrate(s, width, height),
+          imePolicy: imePolicyOverride ?? s.imePolicy,
+          onLog: handleLog,
+        );
+        final id = 'win-${_nextId++}';
+        final running = RunningWindow(
+          id: id,
+          title: 'AndroidDesktop|$package',
+          package: package,
+          process: client.serverProcess,
+          startedAt: DateTime.now(),
+          deviceId: deviceId,
+          textureId: textureId,
+          streamClient: client,
+        );
+        created = running;
+        _windows[id] = running;
+        Win32Job.instance.assignChild(client.serverProcess.pid);
+        _appendLog('> texture-stream $package scid=${client.scid.toRadixString(16).padLeft(8, '0')} texture=$textureId');
+        unawaited(client.serverProcess.exitCode.then((code) {
+          running.exitCode = code;
+          _appendLog('[$package] exited with code $code');
+          _pruneExitedWindows();
+          onWindowExited?.call(id);
+        }));
+        if (!completer.isCompleted) completer.complete(running);
+      } catch (e) {
+        _appendLog('texture launch failed: $e');
+        if (!completer.isCompleted) completer.completeError(e);
+      }
+    }).catchError((Object error) {
+      if (!completer.isCompleted) completer.completeError(error);
+    });
+    return completer.future;
+  }
 
   Future<RunningWindow> _launch(EngineLaunchSpec spec, {required String deviceId, String? package}) async {
     final completer = Completer<RunningWindow>();
@@ -285,7 +405,17 @@ class ScrcpyManager {
     final window = _windows[id];
     if (window == null || window.exitCode != null || _closing.contains(id)) return;
     _closing.add(id);
-    unawaited(_closeWindow(window));
+    unawaited(window.streamClient != null ? _closeTextureWindow(window) : _closeWindow(window));
+  }
+
+  Future<void> _closeTextureWindow(RunningWindow window) async {
+    try {
+      await window.streamClient?.dispose();
+    } catch (_) {}
+    try {
+      window.process.kill();
+    } catch (_) {}
+    _closing.remove(window.id);
   }
 
   Future<void> _closeWindow(RunningWindow window) async {

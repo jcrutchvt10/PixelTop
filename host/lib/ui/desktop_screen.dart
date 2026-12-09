@@ -216,7 +216,7 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                         child: controller.engineError != null
                             ? _EngineErrorPanel(message: controller.engineError!)
                             : controller.devices.isEmpty && controller.hasScanned && !controller.isRefreshing && !controller.busy
-                                ? _NoDevicePanel(onRefresh: controller.refreshDevices, onConnect: _connectWireless)
+                                ? _NoDevicePanel(onRefresh: () => controller.refreshDevices(manual: true), onConnect: _connectWireless)
                                 : _DesktopIcons(controller: controller, onLaunch: _launch),
                       ),
                       const SizedBox(height: 80),
@@ -251,7 +251,7 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                       _updateOverlayState();
                     }
                   },
-                  onRefresh: controller.refreshDevices,
+                  onRefresh: () => controller.refreshDevices(manual: true),
                   onPair: _pairWireless,
                   onToggleLog: () => setState(() => _showLog = !_showLog),
                   onOpenMedia: () {

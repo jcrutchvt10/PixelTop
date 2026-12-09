@@ -1,0 +1,112 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:androidex_host/src/stream/h264_decoder.dart';
+import 'package:androidex_host/src/stream/scrcpy_stream_client.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  group('parseStreamPacketHeader', () {
+    test('session packet: size + client-resized flag', () {
+      final h = Uint8List.fromList([0x80, 0, 0, 1, 0, 0, 0x03, 0x20, 0, 0, 0x02, 0x58]);
+      final info = parseStreamPacketHeader(h);
+      expect(info.isSession, isTrue);
+      expect(info.width, 800);
+      expect(info.height, 600);
+      expect(info.clientResized, isTrue);
+    });
+
+    test('media packet: config/key flags + size', () {
+      final h = Uint8List.fromList([0x60, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x12, 0x34]);
+      final info = parseStreamPacketHeader(h);
+      expect(info.isSession, isFalse);
+      expect(info.isConfig, isTrue);
+      expect(info.isKeyFrame, isTrue);
+      expect(info.size, 0x1234);
+    });
+
+    test('plain media packet: no flags', () {
+      final h = Uint8List.fromList([0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
+      final info = parseStreamPacketHeader(h);
+      expect(info.isConfig, isFalse);
+      expect(info.isKeyFrame, isFalse);
+      expect(info.size, 10);
+    });
+  });
+
+  group('control serialization', () {
+    test('inject keycode layout', () {
+      final b = serializeInjectKeycode(action: 0, keycode: 66, metastate: 0x1000);
+      expect(b, [0, 0, 0, 0, 0, 66, 0, 0, 0, 0, 0, 0, 0x10, 0x00]);
+    });
+
+    test('inject text: u32 length + utf8 payload', () {
+      final b = serializeInjectText('hé');
+      expect(b[0], ctrlInjectText);
+      expect(b.length, 1 + 4 + 3);
+      expect(b[4], 3);
+      expect(b.sublist(5), [104, 195, 169]);
+    });
+
+    test('inject touch layout', () {
+      final b = serializeInjectTouch(
+        action: 0,
+        pointerId: -1,
+        x: 10,
+        y: 20,
+        screenW: 100,
+        screenH: 200,
+        pressure: 1.0,
+      );
+      expect(b.length, 32);
+      expect(b[0], ctrlInjectTouch);
+      expect(b.sublist(2, 10), List.filled(8, 0xFF)); // pointer id -1
+      expect(b.sublist(10, 14), [0, 0, 0, 10]); // x
+      expect(b.sublist(14, 18), [0, 0, 0, 20]); // y
+      expect(b.sublist(18, 20), [0, 100]); // screen w
+      expect(b.sublist(20, 22), [0, 200]); // screen h
+      expect(b.sublist(22, 24), [0xFF, 0xFF]); // pressure 1.0 -> 0xFFFF
+    });
+
+    test('start_app layout: type + 1-byte length + name', () {
+      final b = serializeStartApp('&com.example.app');
+      expect(b[0], 16);
+      expect(b[1], 16);
+      expect(utf8.decode(b.sublist(2)), '&com.example.app');
+    });
+
+    test('resize display layout', () {
+      final b = serializeResizeDisplay(1016, 654);
+      expect(b, [ctrlResizeDisplay, 0x03, 0xF8, 0x02, 0x8E]);
+    });
+
+    test('scroll layout has fixed 21-byte size', () {
+      final b = serializeInjectScroll(x: 1, y: 2, screenW: 3, screenH: 4, hscroll: 0, vscroll: -8);
+      expect(b.length, 21);
+      expect(b[0], ctrlInjectScroll);
+    });
+  });
+
+  group('yuv conversion', () {
+    test('neutral chroma mid-gray', () {
+      final rgba = yuv420ToRgba(
+        y: Uint8List.fromList([128, 128, 128, 128]),
+        yStride: 2,
+        u: Uint8List.fromList([128]),
+        uStride: 1,
+        v: Uint8List.fromList([128]),
+        vStride: 1,
+        width: 2,
+        height: 2,
+      );
+      // C=112: (298*112+128)>>8 = 130 for all channels.
+      expect(rgba, [130, 130, 130, 255, 130, 130, 130, 255, 130, 130, 130, 255, 130, 130, 130, 255]);
+    });
+
+    test('nv12 deinterleave', () {
+      final split = deinterleaveNv12(Uint8List.fromList([10, 20, 30, 40]), 4, 4, 2);
+      expect(split.u, [10, 30]);
+      expect(split.v, [20, 40]);
+    });
+  });
+}

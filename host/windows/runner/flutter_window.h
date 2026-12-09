@@ -3,8 +3,14 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <flutter_texture_registrar.h>
 
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -23,11 +29,34 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  // Phase-3 texture streaming: one provider per Dart-created texture.
+  // Dart pushes RGBA frames over the "androidex/texture" channel; the
+  // engine pulls them via the pixel-buffer callback on the raster thread.
+  struct TextureProvider {
+    mutable std::mutex mutex;
+    std::vector<uint8_t> rgba;
+    std::vector<uint8_t> scratch;  // scaled copy when surface size != frame size
+    int width = 0;
+    int height = 0;
+    FlutterDesktopPixelBuffer buffer{};
+  };
+  static const FlutterDesktopPixelBuffer* TextureCopyCallback(
+      size_t width, size_t height, void* user_data);
+  static void TextureReleased(void* user_data);
+  void HandleTextureMethodCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  FlutterDesktopTextureRegistrarRef texture_registrar_ = nullptr;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      texture_channel_;
+  std::unordered_map<int64_t, TextureProvider*> texture_providers_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

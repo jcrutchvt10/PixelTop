@@ -418,7 +418,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 label: const Text('Connect Wi‑Fi IP'),
               ),
               OutlinedButton.icon(
-                onPressed: () => controller.refreshDevices(),
+                onPressed: () => controller.refreshDevices(manual: true),
                 icon: const Icon(Icons.refresh_rounded, size: 18),
                 label: const Text('Refresh ADB Devices'),
               ),
@@ -753,6 +753,32 @@ class _SettingsDialogState extends State<SettingsDialog> {
             onSelectionChanged: (set) {
               final parts = set.first.split('x');
               settings.update(width: int.tryParse(parts[0]), height: int.tryParse(parts[1]));
+              setState(() {});
+            },
+          ),
+          const SizedBox(height: 24),
+          const Text(
+            'App Window Rendering',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              color: Colors.white,
+            ),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Embedded reuses native scrcpy windows docked into the shell. Texture (experimental) decodes the stream in-process into Flutter textures — same phone-parallel behavior, no native child windows. Applies to newly launched windows.',
+            style: TextStyle(fontSize: 12, color: Colors.white60),
+          ),
+          const SizedBox(height: 10),
+          SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(value: 'embedded', label: Text('Embedded (native)')),
+              ButtonSegment(value: 'texture', label: Text('Texture (experimental)')),
+            ],
+            selected: {settings.renderMode},
+            onSelectionChanged: (set) {
+              settings.update(renderMode: set.first);
               setState(() {});
             },
           ),

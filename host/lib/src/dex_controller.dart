@@ -208,6 +208,7 @@ class DexController extends ChangeNotifier {
         }
       },
     );
+    _scrcpy!.adbExePath = adbPath;
     _displayPolicy = VirtualDisplayPolicy(
       _adb!,
       (line) => _scrcpy?.appendExternalLog(line),
@@ -308,27 +309,37 @@ class DexController extends ChangeNotifier {
   /// **Atomic swap**: `devices` is replaced as a whole; it is NEVER emptied
   /// transiently while async adb queries are in flight, so listeners never
   /// see `devices.isEmpty` for a connected phone.
-  Future<void> refreshDevices() async {
+  String _deviceSignature() =>
+      '${devices.map((d) => '${d.device.id}:${d.model}:${d.userPackages.length}:${d.systemPackages.length}').join(',')}|${selected?.device.id}|$tunnelReady|${companion.connected}';
+
+  /// [manual] refreshes (dock/settings buttons) show the spinner and always
+  /// notify; background polls (15s timer, track-devices) are silent when
+  /// nothing changed — previously every poll rebuilt the whole shell and
+  /// re-synced every embedded window, causing visible flicker/defects.
+  Future<void> refreshDevices({bool manual = false}) async {
     final client = _adb;
     if (client == null) return;
     if (_refreshing) {
       _refreshPending = true;
       return;
     }
+    final before = _deviceSignature();
     _refreshing = true;
     try {
       do {
         _refreshPending = false;
-        await _refreshDevicesOnce(client);
+        await _refreshDevicesOnce(client, manual: manual);
       } while (_refreshPending);
     } finally {
       _refreshing = false;
       _everScanned = true;
-      notifyListeners();
+      if (manual || _deviceSignature() != before) {
+        notifyListeners();
+      }
     }
   }
 
-  Future<void> _refreshDevicesOnce(AdbClient client) async {
+  Future<void> _refreshDevicesOnce(AdbClient client, {bool manual = false}) async {
     await _guard(() async {
       await client.startServer();
       final found = await client.devices();
@@ -338,10 +349,18 @@ class DexController extends ChangeNotifier {
         try { return await client.getModel(d.id); } catch (_) { return d.id; }
       }));
       final densities = await Future.wait(readyDevices.map((d) => client.getDisplayDensity(d.id)));
+      // Background polls reuse the previous scan's package lists when the
+      // device set is unchanged (pm list is the expensive part); manual
+      // refresh and newly-appeared devices always rescan.
+      final previousById = {for (final d in devices) d.device.id: d};
       final userPkgs = await Future.wait(readyDevices.map((d) async {
+        final prev = previousById[d.id];
+        if (prev != null && !manual) return prev.userPackages;
         try { return await client.listPackages(d.id, thirdParty: true); } catch (_) { return <String>[]; }
       }));
       final systemPkgs = await Future.wait(readyDevices.map((d) async {
+        final prev = previousById[d.id];
+        if (prev != null && !manual) return prev.systemPackages;
         try { return await client.listSystemPackages(d.id); } catch (_) { return <String>[]; }
       }));
       final next = <DeviceModel>[
@@ -407,11 +426,13 @@ class DexController extends ChangeNotifier {
         statusMessage = 'Auto-launching $auto…';
         _scrcpy?.appendExternalLog('autolaunch: $auto');
         unawaited(_guard(() async {
-          await scrcpy.launchApp(selected!.device.id, auto, densityOverride: effectiveDisplayDensity);
+          await scrcpy.launchApp(selected!.device.id, auto,
+              densityOverride: effectiveDisplayDensity,
+              useTexture: DesktopSettingsService.instance.renderMode == 'texture');
           unawaited(refreshAppLocation(auto));
         }));
       }
-    });
+    }, setBusy: manual, notify: false);
   }
 
   Future<void> selectDevice(DeviceModel device) async {
@@ -623,6 +644,7 @@ class DexController extends ChangeNotifier {
         densityOverride: effectiveDisplayDensity,
         imePolicyOverride: AppPrefsService.instance.imePolicy(package),
         audioEnabledOverride: AppPrefsService.instance.audioEnabled(package),
+        useTexture: DesktopSettingsService.instance.renderMode == 'texture',
       );
       _saveSession();
       unawaited(refreshAppLocation(package));
@@ -1046,19 +1068,23 @@ class DexController extends ChangeNotifier {
     _companionLink.dispose();
   }
 
-  Future<void> _guard(Future<void> Function() action) async {
-    _busyDepth++;
-    busy = true;
+  Future<void> _guard(Future<void> Function() action, {bool setBusy = true, bool notify = true}) async {
+    if (setBusy) {
+      _busyDepth++;
+      busy = true;
+    }
     lastError = null;
-    notifyListeners();
+    if (notify) notifyListeners();
     try {
       await action();
     } catch (e) {
       lastError = e.toString();
     } finally {
-      _busyDepth--;
-      busy = _busyDepth > 0;
-      notifyListeners();
+      if (setBusy) {
+        _busyDepth--;
+        busy = _busyDepth > 0;
+      }
+      if (notify) notifyListeners();
     }
   }
 }

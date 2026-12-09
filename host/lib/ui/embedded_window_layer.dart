@@ -14,6 +14,7 @@ import '../src/dex_controller.dart';
 import '../src/scrcpy_manager.dart';
 import '../src/win32_window_service.dart';
 import 'desktop_widgets.dart';
+import 'texture_window_content.dart';
 
 /// Height of the Flutter-owned title bar above the native (embedded) child.
 const _kTitleHeight = 38.0;
@@ -383,13 +384,15 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     _saveHostWindowPlacementIfChanged();
     // Cheap idle path: nothing to embed and nothing changed → no EnumWindows,
     // no SetWindowPos, no setState. This timer runs every 750 ms forever.
-    final pendingEmbed = windows.any((w) => _embedded[w.id] != true && !_embedFailed.contains(w.id));
+    final pendingEmbed =
+        windows.any((w) => w.textureId == null && _embedded[w.id] != true && !_embedFailed.contains(w.id));
     if (!pendingEmbed && windows.length == _hwnds.length) return;
     _syncLayerState(windows);
     _syncNativeBounds(windows);
     var changed = false;
     for (final window in windows) {
       if (_embedded[window.id] == true || _embedFailed.contains(window.id)) continue;
+      if (window.textureId != null) continue; // texture mode: no native child to embed
       final attempts = (_searchAttempts[window.id] ?? 0) + 1;
       _searchAttempts[window.id] = attempts;
       if (attempts > 40) {
@@ -433,6 +436,15 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   }
 
   void _moveNative(RunningWindow window, WindowBounds bounds, {bool interactive = true}) {
+    if (window.streamClient != null) {
+      // Texture mode: virtual display follows the card on commit only
+      // (one RESIZE_DISPLAY per drag, mirroring the embedded WM_SIZE rule).
+      if (!interactive) {
+        final physical = _toPhysical(bounds, context);
+        window.streamClient!.resizeDisplay(physical.width, physical.height);
+      }
+      return;
+    }
     final hwnd = _hwnds[window.id];
     if (hwnd == null) return;
     // The scrcpy process can die at any moment (adb drop); never mutate a
@@ -883,7 +895,9 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
               onPhoneBadge: widget.onPhoneBadge,
             ),
             Expanded(
-              child: IgnorePointer(
+              child: widget.window.textureId != null && widget.window.streamClient != null
+                  ? TextureWindowContent(client: widget.window.streamClient!, textureId: widget.window.textureId!)
+                  : IgnorePointer(
                 ignoring: widget.embedded,
                 child: Container(
                 decoration: BoxDecoration(
