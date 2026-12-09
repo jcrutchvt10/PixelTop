@@ -726,6 +726,47 @@ class DexController extends ChangeNotifier {
     });
   }
 
+  /// Embedded-mode deferred app start: the window is embedded and the VD
+  /// flex-sized to the card BEFORE the app launches, so apps that cache
+  /// their first surface/metrics (React Native, some engines) render at
+  /// the right aspect instead of stretching into the resized display.
+  Future<void> _launchDeferredApp(RunningWindow window, AdbDevice device, int displayId) async {
+    if (!window.startAppDeferred || window.startAppLaunched) return;
+    final pkg = window.startAppPackage;
+    if (pkg == null) return;
+    window.startAppLaunched = true;
+    try {
+      if (window.startAppForceStop) {
+        await adb.shell(device.id, 'am force-stop $pkg');
+      }
+      final component = await _resolveMainActivity(device.id, pkg);
+      if (component == null) {
+        _scrcpy?.appendExternalLog('deferred start: no main activity resolved for $pkg');
+        return;
+      }
+      await adb.shell(
+        device.id,
+        'am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n $component',
+      );
+      _scrcpy?.appendExternalLog('deferred start: $component on display $displayId');
+    } catch (e) {
+      _scrcpy?.appendExternalLog('deferred start FAILED for $pkg: $e');
+    }
+  }
+
+  Future<String?> _resolveMainActivity(String deviceId, String pkg) async {
+    final out = await adb.shell(
+      deviceId,
+      'cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg',
+    );
+    String? found;
+    for (final line in const LineSplitter().convert(out)) {
+      final t = line.trim();
+      if (RegExp(r'^[\w.]+/[\w.]+$').hasMatch(t)) found = t;
+    }
+    return found;
+  }
+
   Future<void> syncVirtualDisplayForWindow(RunningWindow window, {int? width, int? height}) async {
     final device = selected?.device;
     if (device == null) return;
@@ -743,6 +784,7 @@ class DexController extends ChangeNotifier {
         displayId,
         density: effectiveDisplayDensity,
       );
+      await _launchDeferredApp(window, device, displayId);
     }
   }
 

@@ -53,6 +53,14 @@ class RunningWindow {
   /// Density last applied to this window's VD (launch or `wm density`);
   /// Auto-density hysteresis compares against it.
   int? appliedDensity;
+
+  /// Embedded-mode deferred start: app launch waits until after embed +
+  /// first size commit (DexController.syncVirtualDisplayForWindow), so
+  /// size-caching apps (e.g. React Native) start at the final VD size.
+  bool startAppDeferred = false;
+  bool startAppForceStop = false;
+  bool startAppLaunched = false;
+  String? startAppPackage;
 }
 
 class ScrcpyManager {
@@ -169,6 +177,7 @@ class ScrcpyManager {
     int? densityOverride,
     int? maxFpsOverride,
     bool scrollStepSupported = false,
+    bool deferStartApp = false,
     DesktopSettingsService? settingsOverride,
     String? imePolicyOverride,
     bool? audioEnabledOverride,
@@ -187,7 +196,7 @@ class ScrcpyManager {
         '--new-display=${width}x$height/$density',
         '--no-vd-system-decorations',
         '--window-borderless',
-        '--start-app=${_startAppValue(package, forceStop: forceStop, multiInstance: multiInstance)}',
+        if (!deferStartApp) '--start-app=${_startAppValue(package, forceStop: forceStop, multiInstance: multiInstance)}',
         // The engine owns display geometry: window size follows the embedder,
         // and the display follows the window. The host never writes
         // `wm size` for flex windows.
@@ -284,9 +293,14 @@ class ScrcpyManager {
         imePolicyOverride: imePolicyOverride,
         audioEnabledOverride: audioEnabledOverride,
         scrollStepSupported: _scrollStepSupported ?? false,
+        // Deferred embedded start (multi-instance keeps scrcpy's own
+        // stacking semantics via --start-app).
+        deferStartApp: !multiInstance,
       ),
       deviceId: deviceId,
       package: package,
+      deferStartApp: !multiInstance,
+      startAppForceStop: forceStop,
     );
   }
 
@@ -337,6 +351,7 @@ class ScrcpyManager {
           engineDir: engine.directory,
           textureId: textureId,
           startAppValue: _startAppValue(package, forceStop: forceStop, multiInstance: multiInstance),
+          deferStartApp: true,
           displayWidth: width,
           displayHeight: height,
           density: density,
@@ -378,7 +393,13 @@ class ScrcpyManager {
     return completer.future;
   }
 
-  Future<RunningWindow> _launch(EngineLaunchSpec spec, {required String deviceId, String? package}) async {
+  Future<RunningWindow> _launch(
+    EngineLaunchSpec spec, {
+    required String deviceId,
+    String? package,
+    bool deferStartApp = false,
+    bool startAppForceStop = false,
+  }) async {
     final completer = Completer<RunningWindow>();
     _launchQueue = _launchQueue.then((_) async {
       // Ensure the bundled scrcpy-server is discoverable: scrcpy finds it next
@@ -403,6 +424,9 @@ class ScrcpyManager {
         startedAt: DateTime.now(),
         deviceId: deviceId,
       );
+      running.startAppDeferred = deferStartApp;
+      running.startAppForceStop = startAppForceStop;
+      running.startAppPackage = package;
       _windows[id] = running;
       if (!completer.isCompleted) completer.complete(running);
 

@@ -503,6 +503,9 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
       if (!interactive) {
         final physical = _toPhysical(bounds, context);
         window.streamClient!.resizeDisplay(physical.width, physical.height);
+        // First commit: VD is now at card size — safe to start the app
+        // (deferred START_APP; see ScrcpyStreamClient.start).
+        window.streamClient!.flushStartApp();
       }
       return;
     }

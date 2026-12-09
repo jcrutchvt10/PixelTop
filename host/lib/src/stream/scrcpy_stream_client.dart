@@ -389,6 +389,9 @@ class ScrcpyStreamClient {
   /// Encoder cap chosen at launch from the host monitor's refresh rate.
   final int maxFps;
 
+  String? _pendingStartAppValue;
+  Timer? _startAppFallback;
+
   final _Conn _video;
   final Socket _control;
   final H264Decoder _decoder;
@@ -426,6 +429,7 @@ class ScrcpyStreamClient {
     required String engineDir,
     required int textureId,
     required String startAppValue,
+    bool deferStartApp = false,
     required int displayWidth,
     required int displayHeight,
     required int density,
@@ -527,7 +531,18 @@ class ScrcpyStreamClient {
       );
       client.deviceName = deviceName;
       client.stats.maxFps = maxFps;
-      client._send(serializeStartApp(startAppValue));
+      if (deferStartApp) {
+        // The VD was just created at a provisional size; the window layer
+        // flushes START_APP after the first bounds commit resizes the VD
+        // to the actual card size. Starting earlier makes apps that cache
+        // their initial surface/metrics (e.g. React Native) render forever
+        // stretched into the resized display. Backstop flush in case the
+        // layer never commits.
+        client._pendingStartAppValue = startAppValue;
+        client._startAppFallback = Timer(const Duration(milliseconds: 1500), client.flushStartApp);
+      } else {
+        client._send(serializeStartApp(startAppValue));
+      }
       unawaited(client._videoLoop());
       unawaited(client._controlDrain());
       return client;
@@ -720,6 +735,17 @@ class ScrcpyStreamClient {
     if (stats.targetFps == clamped) return;
     stats.targetFps = clamped;
     _pacer.setMinInterval(Duration(microseconds: (1000000 / clamped).round()));
+  }
+
+  /// Sends a deferred START_APP (see [ScrcpyStreamClient.start] deferral).
+  /// Idempotent: later calls are no-ops.
+  void flushStartApp() {
+    final pending = _pendingStartAppValue;
+    if (pending == null) return;
+    _pendingStartAppValue = null;
+    _startAppFallback?.cancel();
+    _startAppFallback = null;
+    _send(serializeStartApp(pending));
   }
 
   void resizeDisplay(int width, int height) {

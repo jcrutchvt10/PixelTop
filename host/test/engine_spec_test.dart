@@ -61,6 +61,13 @@ void main() {
       expect(stepped.args, contains('--scroll-step=0.75'));
     });
 
+    test('deferStartApp omits --start-app (host starts app after embed)', () {
+      final spec = manager.specForApp('SERIAL', 'com.example.app', deferStartApp: true);
+      expect(spec.args.join(' '), isNot(contains('--start-app')));
+      final normal = manager.specForApp('SERIAL', 'com.example.app');
+      expect(normal.args, contains('--start-app=com.example.app'));
+    });
+
     test('audio arg follows the setting', () {
       settings.audioEnabled = false;
       expect(manager.specForApp('SERIAL', 'p').args, contains('--no-audio'));
