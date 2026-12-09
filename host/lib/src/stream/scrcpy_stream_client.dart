@@ -166,6 +166,11 @@ Uint8List serializeStartApp(String name) {
   return b;
 }
 
+/// RESET_VIDEO is an empty control message (type byte only) — the server
+/// resets its encoder and emits a fresh config + IDR (ControlMessageReader
+/// `createEmpty` case). Used when resuming a paused stream.
+Uint8List serializeResetVideo() => Uint8List.fromList([17]);
+
 Uint8List serializeResizeDisplay(int width, int height) {
   final b = Uint8List(5);
   b[0] = ctrlResizeDisplay;
@@ -254,6 +259,58 @@ class _Conn {
 typedef AdbRunner = Future<String> Function(List<String> args);
 typedef FrameCallback = void Function(Uint8List rgba, int width, int height);
 
+/// Rate-limits texture pushes to ~60 Hz. Decoding still happens for every
+/// packet (the H264 reference chain must stay intact); only the expensive
+/// channel push + GPU upload is throttled, and dropped pushes are counted
+/// rather than silently queueing stale frames behind the channel.
+class FramePacer {
+  FramePacer({this.minInterval = const Duration(microseconds: 16667)});
+
+  final Duration minInterval;
+  DateTime? _lastPush;
+
+  bool shouldPush(DateTime now, {bool force = false}) {
+    if (force || _lastPush == null) return true;
+    return now.difference(_lastPush!) >= minInterval;
+  }
+
+  void markPushed(DateTime now) => _lastPush = now;
+
+  void reset() => _lastPush = null;
+}
+
+/// Per-stream counters surfaced by diagnostics + the title-bar stats dialog.
+/// Kept allocation-free on the hot path (plain ints + two timestamps).
+class StreamStats {
+  int sessions = 0;
+  int configPackets = 0;
+  int packetsReceived = 0;
+  int framesDecoded = 0;
+  int framesPushed = 0;
+  int framesPacerDropped = 0;
+  int framesSkippedPaused = 0;
+  int decodeMicros = 0;
+  int pauseCount = 0;
+  int touchCount = 0;
+  int scrollCount = 0;
+  int keyCount = 0;
+  int textCount = 0;
+  DateTime? lastFrameAt;
+  DateTime? lastInputAt;
+
+  double get avgDecodeMs => framesDecoded == 0 ? 0 : decodeMicros / framesDecoded / 1000;
+
+  String snapshot() {
+    String fmt(DateTime? t) => t == null ? 'never' : t.toIso8601String();
+    return 'stream stats:\n'
+        '  sessions=$sessions config=$configPackets packets=$packetsReceived\n'
+        '  decoded=$framesDecoded pushed=$framesPushed pacerDropped=$framesPacerDropped skippedPaused=$framesSkippedPaused\n'
+        '  avgDecode=${avgDecodeMs.toStringAsFixed(2)}ms pauses=$pauseCount\n'
+        '  input touch=$touchCount scroll=$scrollCount keys=$keyCount text=$textCount\n'
+        '  lastFrame=${fmt(lastFrameAt)} lastInput=${fmt(lastInputAt)}';
+  }
+}
+
 class ScrcpyStreamClient {
   ScrcpyStreamClient._({
     required this.serverProcess,
@@ -297,6 +354,12 @@ class ScrcpyStreamClient {
   /// Notifies listeners (texture widget aspect) when the frame size changes
   /// (session packet / resize echo).
   final ValueNotifier<Size> frameSize = ValueNotifier(Size.zero);
+  final StreamStats stats = StreamStats();
+  final FramePacer _pacer = FramePacer();
+  bool _paused = false;
+  bool get paused => _paused;
+  int _lastPushedWidth = 0;
+  int _lastPushedHeight = 0;
   String deviceName = '';
   bool _disposed = false;
   bool _disconnectNotified = false;
@@ -443,6 +506,8 @@ class ScrcpyStreamClient {
         final header = await _video.readExact(12);
         final info = parseStreamPacketHeader(header);
         if (info.isSession) {
+          stats.sessions++;
+          _pacer.reset();
           frameWidth = info.width;
           frameHeight = info.height;
           frameSize.value = Size(info.width.toDouble(), info.height.toDouble());
@@ -450,18 +515,40 @@ class ScrcpyStreamClient {
           continue;
         }
         final payload = await _video.readExact(info.size);
+        stats.packetsReceived++;
+        if (info.isConfig) stats.configPackets++;
+        if (_paused) {
+          // Drain without decoding: the socket must keep flowing or the
+          // device encoder back-pressures. Resume sends RESET_VIDEO so the
+          // decoder resyncs from a fresh IDR (see setPaused).
+          stats.framesSkippedPaused++;
+          continue;
+        }
+        final sw = Stopwatch()..start();
         final frame = info.isConfig ? _decoder.sendConfig(payload) : _decoder.decode(payload);
+        sw.stop();
+        stats.decodeMicros += sw.elapsedMicroseconds;
         if (frame != null) {
+          stats.framesDecoded++;
+          final now = DateTime.now();
+          stats.lastFrameAt = now;
           frameWidth = frame.width;
           frameHeight = frame.height;
           if (frameSize.value.width != frame.width.toDouble() || frameSize.value.height != frame.height.toDouble()) {
             frameSize.value = Size(frame.width.toDouble(), frame.height.toDouble());
           }
-          // Push to the Flutter texture (fire-and-forget; frames may be
-          // dropped by the channel under load, which is fine for video).
-          unawaited(TextureChannel.pushFrame(textureId, frame.rgba, frame.width, frame.height)
-              .catchError((_) {}));
-          onFrame?.call(frame.rgba, frame.width, frame.height);
+          final sizeChanged = frame.width != _lastPushedWidth || frame.height != _lastPushedHeight;
+          if (_pacer.shouldPush(now, force: sizeChanged)) {
+            _pacer.markPushed(now);
+            _lastPushedWidth = frame.width;
+            _lastPushedHeight = frame.height;
+            stats.framesPushed++;
+            unawaited(TextureChannel.pushFrame(textureId, frame.rgba, frame.width, frame.height)
+                .catchError((_) {}));
+            onFrame?.call(frame.rgba, frame.width, frame.height);
+          } else {
+            stats.framesPacerDropped++;
+          }
         }
       }
     } catch (_) {
@@ -516,6 +603,8 @@ class ScrcpyStreamClient {
   }
 
   void injectTouch({required int action, required int pointerId, required int x, required int y, double pressure = 1.0}) {
+    stats.touchCount++;
+    stats.lastInputAt = DateTime.now();
     _send(serializeInjectTouch(
       action: action,
       pointerId: pointerId,
@@ -528,6 +617,8 @@ class ScrcpyStreamClient {
   }
 
   void injectScroll({required int x, required int y, double hscroll = 0, required double vscroll}) {
+    stats.scrollCount++;
+    stats.lastInputAt = DateTime.now();
     _send(serializeInjectScroll(
       x: x,
       y: y,
@@ -539,12 +630,31 @@ class ScrcpyStreamClient {
   }
 
   void injectKeycode({required int action, required int keycode, int metastate = 0, int repeat = 0}) {
+    stats.keyCount++;
+    stats.lastInputAt = DateTime.now();
     _send(serializeInjectKeycode(action: action, keycode: keycode, metastate: metastate, repeat: repeat));
   }
 
   void injectText(String text) {
     if (text.isEmpty) return;
+    stats.textCount++;
+    stats.lastInputAt = DateTime.now();
     _send(serializeInjectText(text));
+  }
+
+  /// Pause/resume decoding (window minimized / host iconic). While paused,
+  /// packets are drained but not decoded or pushed — no wasted decode of
+  /// frames nobody can see. Resuming sends RESET_VIDEO for a fresh IDR.
+  void setPaused(bool value) {
+    if (_disposed || _paused == value) return;
+    _paused = value;
+    stats.pauseCount++;
+    if (!value) {
+      _send(serializeResetVideo());
+      _pacer.reset();
+      _lastPushedWidth = 0;
+      _lastPushedHeight = 0;
+    }
   }
 
   void resizeDisplay(int width, int height) {

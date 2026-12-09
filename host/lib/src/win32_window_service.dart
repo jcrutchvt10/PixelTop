@@ -5,6 +5,52 @@ import 'dart:io';
 import 'package:ffi/ffi.dart' as ffi;
 import 'package:ffi/ffi.dart';
 
+/// One attached monitor's work area (physical pixels, virtual-screen coords).
+typedef MonitorWorkArea = ({String device, int x, int y, int width, int height});
+
+/// Validate/clamp a saved host-window rect against current monitors.
+/// Prefers the monitor recorded at save time; falls back to the monitor
+/// containing the rect center, then the first monitor. Returns null when
+/// there are no monitors or the rect is implausibly small (caller then
+/// keeps the legacy virtual-screen validation). Pure — unit-tested.
+({int x, int y, int width, int height})? validatePlacementRect({
+  required int x,
+  required int y,
+  required int width,
+  required int height,
+  required String savedDevice,
+  required List<MonitorWorkArea> monitors,
+}) {
+  if (monitors.isEmpty || width < 320 || height < 200) return null;
+  MonitorWorkArea? target;
+  for (final m in monitors) {
+    if (m.device == savedDevice && savedDevice.isNotEmpty) {
+      target = m;
+      break;
+    }
+  }
+  if (target == null) {
+    final cx = x + width ~/ 2;
+    final cy = y + height ~/ 2;
+    for (final m in monitors) {
+      if (cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height) {
+        target = m;
+        break;
+      }
+    }
+  }
+  target ??= monitors.first;
+  final w = width < target.width ? width : target.width;
+  final h = height < target.height ? height : target.height;
+  var nx = x < target.x ? target.x : x;
+  final maxX = target.x + target.width - w;
+  if (nx > maxX) nx = maxX;
+  var ny = y < target.y ? target.y : y;
+  final maxY = target.y + target.height - h;
+  if (ny > maxY) ny = maxY;
+  return (x: nx, y: ny, width: w, height: h);
+}
+
 /// Minimal Win32 helper used to embed SDL/scrcpy windows inside the Flutter desktop shell.
 ///
 /// This file intentionally avoids importing private Flutter engine APIs. It locates
@@ -48,6 +94,10 @@ class Win32WindowService {
   static final _isWindow = _user32.lookupFunction<_IsWindowNative, _IsWindow>('IsWindow');
   static final _getCurrentProcessId = _kernel32.lookupFunction<_GetCurrentProcessIdNative, _GetCurrentProcessId>('GetCurrentProcessId');
   static final _getSystemMetrics = _user32.lookupFunction<_GetSystemMetricsNative, _GetSystemMetrics>('GetSystemMetrics');
+  static final _isIconic = _user32.lookupFunction<_IsIconicNative, _IsIconic>('IsIconic');
+  static final _monitorFromWindow = _user32.lookupFunction<_MonitorFromWindowNative, _MonitorFromWindow>('MonitorFromWindow');
+  static final _getMonitorInfo = _user32.lookupFunction<_GetMonitorInfoNative, _GetMonitorInfo>('GetMonitorInfoW');
+  static final _enumDisplayMonitors = _user32.lookupFunction<_EnumDisplayMonitorsNative, _EnumDisplayMonitors>('EnumDisplayMonitors');
 
   static int _enumTargetProcessId = 0;
   static final List<int> _matchedWindows = [];
@@ -368,6 +418,75 @@ class Win32WindowService {
     );
   }
 
+  /// True when the host window is minimized (iconic). Used to pause texture
+  /// streams that would otherwise keep decoding off-screen frames.
+  static bool hostIsIconic() {
+    if (!isSupported) return false;
+    final host = findHostWindow();
+    return host != null && _isIconic(host);
+  }
+
+  static String _utf16Device(Pointer<_MonitorInfoEx> info) {
+    final units = <int>[];
+    for (var i = 0; i < 32; i++) {
+      final u = info.ref.szDevice[i];
+      if (u == 0) break;
+      units.add(u);
+    }
+    return String.fromCharCodes(units);
+  }
+
+  static final _collectedMonitors = <MonitorWorkArea>[];
+
+  static bool _monitorEnumProc(int hMonitor, int hdc, Pointer<_Rect> rect, int data) {
+    final info = ffi.calloc<_MonitorInfoEx>();
+    try {
+      info.ref.cbSize = sizeOf<_MonitorInfoEx>();
+      if (_getMonitorInfo(hMonitor, info)) {
+        _collectedMonitors.add((
+          device: _utf16Device(info),
+          x: info.ref.rcWork.left,
+          y: info.ref.rcWork.top,
+          width: info.ref.rcWork.right - info.ref.rcWork.left,
+          height: info.ref.rcWork.bottom - info.ref.rcWork.top,
+        ));
+      }
+    } catch (_) {} finally {
+      ffi.calloc.free(info);
+    }
+    return true;
+  }
+
+  /// All attached monitors with work areas (virtual-screen coords).
+  static List<MonitorWorkArea> monitors() {
+    if (!isSupported) return const [];
+    _collectedMonitors.clear();
+    try {
+      _enumDisplayMonitors(0, Pointer<_Rect>.fromAddress(0), Pointer.fromFunction<_MonitorEnumProcNative>(_monitorEnumProc, true), 0);
+    } catch (_) {
+      return const [];
+    }
+    return List.unmodifiable(_collectedMonitors);
+  }
+
+  /// Device name (e.g. `\\.\DISPLAY2`) of the monitor a window sits on.
+  static String monitorDeviceForWindow(int hwnd) {
+    if (!isSupported || hwnd == 0) return '';
+    try {
+      final hMonitor = _monitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
+      if (hMonitor == 0) return '';
+      final info = ffi.calloc<_MonitorInfoEx>();
+      try {
+        info.ref.cbSize = sizeOf<_MonitorInfoEx>();
+        return _getMonitorInfo(hMonitor, info) ? _utf16Device(info) : '';
+      } finally {
+        ffi.calloc.free(info);
+      }
+    } catch (_) {
+      return '';
+    }
+  }
+
   /// Move/resize any window (used to restore the host window itself).
   static bool moveTopLevelWindow(int hwnd, int x, int y, int width, int height) {
     if (!isSupported || hwnd == 0) return false;
@@ -530,6 +649,15 @@ typedef _GetClientRect = int Function(int hWnd, Pointer<_Rect> rect);
 
 typedef _GetWindowRectNative = Int32 Function(IntPtr hWnd, Pointer<_Rect> lpRect);
 typedef _GetWindowRect = int Function(int hWnd, Pointer<_Rect> rect);
+typedef _IsIconicNative = Bool Function(IntPtr hWnd);
+typedef _IsIconic = bool Function(int hWnd);
+typedef _MonitorFromWindowNative = IntPtr Function(IntPtr hWnd, Uint32 dwFlags);
+typedef _MonitorFromWindow = int Function(int hWnd, int dwFlags);
+typedef _GetMonitorInfoNative = Bool Function(IntPtr hMonitor, Pointer<_MonitorInfoEx> lpmi);
+typedef _GetMonitorInfo = bool Function(int hMonitor, Pointer<_MonitorInfoEx> lpmi);
+typedef _MonitorEnumProcNative = Bool Function(IntPtr hMonitor, IntPtr hdcMonitor, Pointer<_Rect> lprcMonitor, IntPtr dwData);
+typedef _EnumDisplayMonitorsNative = Bool Function(IntPtr hdc, Pointer<_Rect> lprcClip, Pointer<NativeFunction<_MonitorEnumProcNative>> lpfnEnum, IntPtr dwData);
+typedef _EnumDisplayMonitors = bool Function(int hdc, Pointer<_Rect> lprcClip, Pointer<NativeFunction<_MonitorEnumProcNative>> lpfnEnum, int dwData);
 
 typedef _ShowWindowNative = Int32 Function(IntPtr hWnd, Int32 nCmdShow);
 typedef _ShowWindow = int Function(int hWnd, int nCmdShow);
@@ -590,6 +718,21 @@ final class _Point extends Struct {
 
   @Int32()
   external int y;
+}
+
+final class _MonitorInfoEx extends Struct {
+  @Uint32()
+  external int cbSize;
+
+  external _Rect rcMonitor;
+
+  external _Rect rcWork;
+
+  @Uint32()
+  external int dwFlags;
+
+  @Array(32)
+  external Array<Uint16> szDevice;
 }
 
 final class _Rect extends Struct {

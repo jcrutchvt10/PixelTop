@@ -109,4 +109,52 @@ void main() {
       expect(split.v, [20, 40]);
     });
   });
+
+  group('FramePacer', () {
+    test('first push allowed, immediate second blocked, allowed after interval', () {
+      final p = FramePacer(minInterval: const Duration(milliseconds: 16));
+      final t0 = DateTime(2026, 1, 1, 12);
+      expect(p.shouldPush(t0), isTrue);
+      p.markPushed(t0);
+      expect(p.shouldPush(t0.add(const Duration(milliseconds: 8))), isFalse);
+      expect(p.shouldPush(t0.add(const Duration(milliseconds: 16))), isTrue);
+    });
+
+    test('force bypasses the interval (size changes)', () {
+      final p = FramePacer();
+      final t0 = DateTime(2026, 1, 1, 12);
+      p.markPushed(t0);
+      expect(p.shouldPush(t0, force: true), isTrue);
+    });
+
+    test('reset re-allows immediately (session packet / resume)', () {
+      final p = FramePacer();
+      final t0 = DateTime(2026, 1, 1, 12);
+      p.markPushed(t0);
+      p.reset();
+      expect(p.shouldPush(t0), isTrue);
+    });
+  });
+
+  group('StreamStats', () {
+    test('snapshot reports counters and average decode time', () {
+      final s = StreamStats()
+        ..framesDecoded = 4
+        ..decodeMicros = 20000
+        ..framesPushed = 3
+        ..touchCount = 2;
+      final snap = s.snapshot();
+      expect(snap, contains('decoded=4'));
+      expect(snap, contains('pushed=3'));
+      expect(snap, contains('avgDecode=5.00ms'));
+      expect(snap, contains('touch=2'));
+      expect(snap, contains('lastFrame=never'));
+    });
+  });
+
+  group('serializeResetVideo', () {
+    test('empty message: type byte only', () {
+      expect(serializeResetVideo(), [17]);
+    });
+  });
 }

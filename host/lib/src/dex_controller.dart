@@ -230,11 +230,13 @@ class DexController extends ChangeNotifier {
     notifyListeners();
     await refreshDevices();
     // Push-based hotplug; a slow poll remains as backstop in case the
-    // track-devices stream cannot be opened.
+    // track-devices stream cannot be opened. 60 s heartbeat (was 15 s): with
+    // track-devices pushing changes, the poll only needs to reconcile
+    // tunnel/companion state occasionally.
     unawaited(_adb?.startTrackDevices(() {
       unawaited(refreshDevices());
     }));
-    _devicePollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+    _devicePollTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       if (!busy) unawaited(refreshDevices());
     });
   }
@@ -787,7 +789,9 @@ class DexController extends ChangeNotifier {
     buf.writeln('tunnelReady=$tunnelReady');
     buf.writeln('reconnectPhase=$reconnectPhase');
     buf.writeln('companionConnected=${companion.connected}');
-    buf.writeln('device=${selected?.model ?? 'none'} (${selected?.device.id ?? 'none'})');
+    final deviceId = selected?.device.id ?? 'none';
+    final maskedId = deviceId.length > 4 ? '...${deviceId.substring(deviceId.length - 4)}' : deviceId;
+    buf.writeln('device=${selected?.model ?? 'none'} ($maskedId)');
     buf.writeln('focusedWindow=${focusedWindowId ?? 'none'}');
     buf.writeln(Win32WindowService.keyboardBridgeStatus);
     buf.writeln('memory: rss=${(ProcessInfo.currentRss >> 20)} MB peak=${(ProcessInfo.maxRss >> 20)} MB');
@@ -795,6 +799,8 @@ class DexController extends ChangeNotifier {
     buf.writeln('windows=${openWindows.length}');
     for (final w in openWindows) {
       buf.writeln('window id=${w.id} pkg=${w.package ?? 'mirror'} display=${w.virtualDisplayId ?? 'pending'} pid=${w.process.pid} exit=${w.exitCode}');
+      final sc = w.streamClient;
+      if (sc != null) buf.writeln(sc.stats.snapshot());
     }
     buf.writeln('--- engine log (last 120) ---');
     final log = engineLog();
@@ -970,15 +976,20 @@ class DexController extends ChangeNotifier {
     // (uid=2000) is DENIED, so we retry as root when the shell path fails
     // AND root is present AND `useRootFallback` is on. Without root the
     // unprivileged attempt + log still happens; nothing here REQUIRES root.
+    // Deliver the auth token as an intent extra so the companion persists
+    // it and presents it in companion.hello (see CompanionServer). Hex
+    // tokens need no shell quoting.
+    final token = DesktopSettingsService.instance.companionAuthToken.trim();
+    final tokenExtra = token.isEmpty ? '' : ' --es auth_token $token';
     try {
-      final out = await adb.shellOrRoot(deviceId, 'am start-foreground-service -n com.androidex.companion/.DexConnectionService');
+      final out = await adb.shellOrRoot(deviceId, 'am start-foreground-service -n com.androidex.companion/.DexConnectionService$tokenExtra');
       _scrcpy?.appendExternalLog('companion start-foreground-service: ${out.trim()}');
       return;
     } catch (e) {
       _scrcpy?.appendExternalLog('companion start-foreground-service failed: $e');
     }
     try {
-      final out = await adb.shellOrRoot(deviceId, 'am startservice -n com.androidex.companion/.DexConnectionService');
+      final out = await adb.shellOrRoot(deviceId, 'am startservice -n com.androidex.companion/.DexConnectionService$tokenExtra');
       _scrcpy?.appendExternalLog('companion startservice fallback: ${out.trim()}');
     } catch (e) {
       _scrcpy?.appendExternalLog('companion startservice fallback failed: $e');

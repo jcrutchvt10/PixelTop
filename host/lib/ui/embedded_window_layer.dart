@@ -259,6 +259,23 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     if (s.hostWinW < 320 || s.hostWinH < 200) return;
     final host = Win32WindowService.findHostWindow();
     if (host == null) return;
+    // Prefer the monitor recorded at save time (clamped to its current work
+    // area — handles resolution/DPI changes and docked/undocked layouts);
+    // fall back to legacy virtual-screen overlap when monitors are unknown.
+    final monitors = Win32WindowService.monitors();
+    if (monitors.isNotEmpty) {
+      final placed = validatePlacementRect(
+        x: s.hostWinX,
+        y: s.hostWinY,
+        width: s.hostWinW,
+        height: s.hostWinH,
+        savedDevice: s.hostWinMonitor,
+        monitors: monitors,
+      );
+      if (placed == null) return;
+      Win32WindowService.moveTopLevelWindow(host, placed.x, placed.y, placed.width, placed.height);
+      return;
+    }
     final vs = Win32WindowService.virtualScreenRect();
     final overlapW = math.min(s.hostWinX + s.hostWinW, vs.x + vs.width) - math.max(s.hostWinX, vs.x);
     final overlapH = math.min(s.hostWinY + s.hostWinH, vs.y + vs.height) - math.max(s.hostWinY, vs.y);
@@ -287,7 +304,25 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     }
     _placementDirty = false;
     _lastPlacementSave = now;
-    unawaited(DesktopSettingsService.instance.update(hostWinX: wr.x, hostWinY: wr.y, hostWinW: wr.width, hostWinH: wr.height));
+    unawaited(DesktopSettingsService.instance.update(
+      hostWinX: wr.x,
+      hostWinY: wr.y,
+      hostWinW: wr.width,
+      hostWinH: wr.height,
+      hostWinMonitor: Win32WindowService.monitorDeviceForWindow(host),
+    ));
+  }
+
+  /// Pause texture streams whose card is minimized (or any shell overlay is
+  /// open) or while the host window itself is iconic: packets drain on the
+  /// socket but nothing decodes. Runs on the 750 ms retry tick.
+  void _syncTexturePauses(List<RunningWindow> windows) {
+    final hostIconic = Win32WindowService.hostIsIconic();
+    for (final window in windows) {
+      final client = window.streamClient;
+      if (client == null) continue;
+      client.setPaused(hostIconic || _hidden[window.id] == true || _overlaysOpen);
+    }
   }
 
   bool _syncLayerState(List<RunningWindow> windows) {
@@ -382,6 +417,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
       _restoreHostWindowPlacement();
     }
     _saveHostWindowPlacementIfChanged();
+    _syncTexturePauses(windows);
     // Cheap idle path: nothing to embed and nothing changed → no EnumWindows,
     // no SetWindowPos, no setState. This timer runs every 750 ms forever.
     final pendingEmbed =
@@ -753,6 +789,10 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
             value: 'audio', checked: audio, child: const Text('Audio for this app (next launch)')),
         CheckedPopupMenuItem<String>(
             value: 'ime', checked: imeLocal, child: const Text('Show Android keyboard in window (next launch)')),
+        PopupMenuItem<String>(
+          value: 'stats',
+          child: Text(widget.window.streamClient == null ? 'Stream stats (embedded: n/a)' : 'Stream stats…'),
+        ),
         const PopupMenuDivider(),
         const PopupMenuItem<String>(value: 'instance', child: Text('Launch another instance')),
       ],
@@ -768,11 +808,34 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
       case 'ime':
         await prefs.setImePolicy(package, imeLocal ? 'hide' : 'local');
         break;
+      case 'stats':
+        _showStreamStats(widget.window);
+        return;
       case 'instance':
         widget.onLaunchAnotherInstance();
         return;
     }
     if (mounted) setState(() {});
+  }
+
+  void _showStreamStats(RunningWindow window) {
+    final client = window.streamClient;
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Stream stats'),
+        content: SelectableText(
+          client == null
+              ? 'Embedded mode (scrcpy.exe): no in-process stream stats.\n'
+                  'window=${window.id} package=${window.package ?? 'mirror'} '
+                  'vd=${window.virtualDisplayId ?? 'pending'}'
+              : '${window.package ?? 'mirror'} (vd=${window.virtualDisplayId ?? 'pending'})\n${client.stats.snapshot()}',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
+        ],
+      ),
+    );
   }
 
   void _onResizeStart(int edges, Offset position) {

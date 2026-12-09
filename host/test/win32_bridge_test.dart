@@ -26,4 +26,47 @@ void main() {
     },
     skip: win ? false : 'Win32 only',
   );
+
+  group('validatePlacementRect', () {
+    const monitors = <MonitorWorkArea>[
+      (device: 'DISPLAY1', x: 0, y: 0, width: 1920, height: 1040),
+      (device: 'DISPLAY2', x: -1920, y: 153, width: 1920, height: 1032),
+    ];
+
+    test('saved monitor preferred; fitting rect unchanged', () {
+      final r = validatePlacementRect(
+        x: -1800, y: 200, width: 1200, height: 800,
+        savedDevice: 'DISPLAY2', monitors: monitors,
+      );
+      expect(r, (x: -1800, y: 200, width: 1200, height: 800));
+    });
+
+    test('rect overflowing saved monitor is clamped into it', () {
+      final r = validatePlacementRect(
+        x: -400, y: 200, width: 1200, height: 800,
+        savedDevice: 'DISPLAY2', monitors: monitors,
+      );
+      // maxX on DISPLAY2 = -1920 + 1920 - 1200 = -1200
+      expect(r, (x: -1200, y: 200, width: 1200, height: 800));
+    });
+
+    test('unknown device falls back to monitor containing center', () {
+      final r = validatePlacementRect(
+        x: 100, y: 100, width: 800, height: 600,
+        savedDevice: 'DISPLAY9', monitors: monitors,
+      );
+      expect(r, (x: 100, y: 100, width: 800, height: 600));
+    });
+
+    test('no monitors or tiny rect -> null (legacy fallback)', () {
+      expect(
+        validatePlacementRect(x: 0, y: 0, width: 800, height: 600, savedDevice: '', monitors: const []),
+        isNull,
+      );
+      expect(
+        validatePlacementRect(x: 0, y: 0, width: 100, height: 100, savedDevice: 'DISPLAY1', monitors: monitors),
+        isNull,
+      );
+    });
+  });
 }

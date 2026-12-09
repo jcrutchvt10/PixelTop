@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
@@ -16,6 +17,13 @@ enum WallpaperPreset {
   const WallpaperPreset(this.label, this.colors);
   final String label;
   final List<int> colors;
+}
+
+/// 32-char hex companion auth token (128 bits from a secure RNG).
+/// Injectable RNG keeps the format unit-testable.
+String generateAuthToken([math.Random? random]) {
+  final r = random ?? math.Random.secure();
+  return List.generate(16, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
 }
 
 class DesktopSettingsService extends ChangeNotifier {
@@ -63,6 +71,10 @@ class DesktopSettingsService extends ChangeNotifier {
   int hostWinY = 0;
   int hostWinW = 0;
   int hostWinH = 0;
+  /// Windows monitor device name (e.g. `\\.\DISPLAY2`) the saved host rect
+  /// belongs to; empty on legacy settings. Restore prefers this monitor's
+  /// work area when the device is still attached.
+  String hostWinMonitor = '';
   /// One-time "click inside the window to type" hint has been dismissed.
   bool focusHintDismissed = false;
 
@@ -140,10 +152,20 @@ class DesktopSettingsService extends ChangeNotifier {
         hostWinY = (json['hostWinY'] as num?)?.toInt() ?? 0;
         hostWinW = (json['hostWinW'] as num?)?.toInt() ?? 0;
         hostWinH = (json['hostWinH'] as num?)?.toInt() ?? 0;
+        hostWinMonitor = json['hostWinMonitor']?.toString() ?? '';
         focusHintDismissed = json['focusHintDismissed'] == true;
         renderMode = json['renderMode']?.toString() == 'texture' ? 'texture' : 'embedded';
       }
     } catch (_) {}
+    // Auto-provision the companion auth token on first run. The host passes
+    // it to the companion service as an intent extra at launch (see
+    // DexController), so setup no longer requires typing it into the
+    // companion app by hand; the manual Settings/companion fields still
+    // override. Persist immediately so companion restarts keep matching.
+    if (companionAuthToken.trim().isEmpty) {
+      companionAuthToken = generateAuthToken();
+      await update();
+    }
     notifyListeners();
   }
 
@@ -170,6 +192,7 @@ class DesktopSettingsService extends ChangeNotifier {
     int? hostWinY,
     int? hostWinW,
     int? hostWinH,
+    String? hostWinMonitor,
     bool? focusHintDismissed,
     String? renderMode,
   }) async {
@@ -195,6 +218,7 @@ class DesktopSettingsService extends ChangeNotifier {
     if (hostWinY != null) this.hostWinY = hostWinY;
     if (hostWinW != null) this.hostWinW = hostWinW;
     if (hostWinH != null) this.hostWinH = hostWinH;
+    if (hostWinMonitor != null) this.hostWinMonitor = hostWinMonitor;
     if (focusHintDismissed != null) this.focusHintDismissed = focusHintDismissed;
     if (renderMode != null && (renderMode == 'embedded' || renderMode == 'texture')) this.renderMode = renderMode;
 
@@ -228,6 +252,7 @@ class DesktopSettingsService extends ChangeNotifier {
         'hostWinY': this.hostWinY,
         'hostWinW': this.hostWinW,
         'hostWinH': this.hostWinH,
+        'hostWinMonitor': this.hostWinMonitor,
         'focusHintDismissed': this.focusHintDismissed,
         'renderMode': this.renderMode,
       };

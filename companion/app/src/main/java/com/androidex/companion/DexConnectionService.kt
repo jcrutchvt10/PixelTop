@@ -77,6 +77,18 @@ class DexConnectionService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // Auth token delivered by the host as an intent extra on each
+        // (re)start; persist it and rotate the socket so the new token is
+        // presented in companion.hello on the fresh connection.
+        val token = intent?.getStringExtra("auth_token")?.trim().orEmpty()
+        if (token.isNotEmpty() && token != CompanionPrefs.authToken(this)) {
+            CompanionPrefs.setAuthToken(this, token)
+            if (running.get()) {
+                socket?.close(1000, "auth token updated")
+                socket = null
+                scheduleReconnect()
+            }
+        }
         if (running.compareAndSet(false, true)) {
             stateReporter.start()
             mediaBridge.start()
