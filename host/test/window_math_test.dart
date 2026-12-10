@@ -1,5 +1,5 @@
 import 'package:androidex_host/ui/embedded_window_layer.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 WindowBounds bounds(double x, double y, double w, double h, {bool maximized = false}) =>

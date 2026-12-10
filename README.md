@@ -61,9 +61,9 @@ the desktop) is out of scope.
 
 ## Build
 
-Prerequisites: Flutter 3.x (stable, Windows desktop enabled), JDK 17 (the
-companion compiles to Java 17 and AGP 8.7 requires JDK 17+), Android SDK
-(compile SDK 36), Gradle 8.9+ via the wrapper in `companion/`.
+Prerequisites: Flutter 3.50+ stable (Dart 3.14+, Windows desktop enabled),
+JDK 17 (the companion compiles to Java 17 and AGP 8.7 requires JDK 17+),
+Android SDK (compile SDK 36), Gradle 8.9+ via the wrapper in `companion/`.
 
 1. Engine (prebuilt in `dist/scrcpy-win64`) or rebuild: see `docs/VENDORED-SCRCPY.md`.
 2. Host: `cd host && flutter pub get && flutter run -d windows`
