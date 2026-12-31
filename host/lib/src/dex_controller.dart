@@ -251,7 +251,33 @@ class DexController extends ChangeNotifier {
     });
   }
 
-  /// One-click install of the bundled KernelSU `AndroidDesktopWM` module on a
+  /// Queries or sets Tailscale Direct TCP ADB on rooted devices
+  /// (running on tun1 / Tailscale IP, default port 5555).
+  Future<String?> getTailscaleIp() async {
+    final device = selected?.device;
+    if (device == null || !deviceRooted) return null;
+    try {
+      final out = await adb.shellOrRoot(device.id, 'ip -4 addr show tun1 2>/dev/null || ip -4 addr show tailscale0 2>/dev/null');
+      final m = RegExp(r'inet\s+(\d+\.\d+\.\d+\.\d+)').firstMatch(out);
+      return m?.group(1);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> enableTailscaleAdb({int port = 5555}) async {
+    final device = selected?.device;
+    if (device == null || !deviceRooted) return;
+    await _guard(() async {
+      await adb.shellOrRoot(device.id, 'setprop service.adb.tcp.port $port && stop adbd && start adbd');
+      final ip = await getTailscaleIp();
+      if (ip != null) {
+        statusMessage = 'Tailscale TCP ADB active on $ip:$port. Tap Connect Wi‑Fi to link wirelessly.';
+      } else {
+        statusMessage = 'ADB TCP port set to $port.';
+      }
+    });
+  }
   /// rooted Pixel so virtual-display windowing defaults persist cleanly across boots.
   Future<void> installKernelSuModule() async {
     final device = selected?.device;
@@ -1505,6 +1531,11 @@ Get-CimInstance Win32_Process -Filter "Name='scrcpy.exe'" |
       'pm grant com.androidex.companion android.permission.PACKAGE_USAGE_STATS',
       'cmd deviceidle whitelist +com.androidex.companion',
       'am set-standby-bucket com.androidex.companion active',
+      // Android 17 / Enhanced Notification Protection + background service:
+      'appops set com.androidex.companion RECEIVE_SENSITIVE_NOTIFICATIONS allow 2>/dev/null || true',
+      'appops set com.androidex.companion ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true',
+      'appops set com.androidex.companion GET_USAGE_STATS allow 2>/dev/null || true',
+      'appops set com.androidex.companion SYSTEM_ALERT_WINDOW allow 2>/dev/null || true',
     ];
     for (final command in commands) {
       try {

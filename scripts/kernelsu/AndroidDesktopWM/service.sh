@@ -9,5 +9,5 @@ settings put global force_desktop_mode_on_external_displays 0
 settings put global enable_freeform_support 1
 settings put global force_resizable_activities 1
 settings put global enable_non_resizable_multi_window 1
-cmd window set-multi-window-config --supportsNonResizable 1 2>/dev/null || \
-  wm set-multi-window-config --supportsNonResizable 1
+cmd window set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight 0 2>/dev/null || \
+  wm set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight 0

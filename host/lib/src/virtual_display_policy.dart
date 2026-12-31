@@ -97,7 +97,7 @@ class VirtualDisplayPolicy {
       'settings put global enable_freeform_support 1',
       'settings put global force_resizable_activities 1',
       'settings put global enable_non_resizable_multi_window 1',
-      'wm set-multi-window-config --supportsNonResizable 1',
+      'cmd window set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight 0 2>/dev/null || wm set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight 0',
     ];
     // Batch into a single adb shell round-trip; fall back to per-command
     // execution if any subcommand fails on this Android build.
@@ -154,7 +154,7 @@ class VirtualDisplayPolicy {
         await _tryShell(deviceId, 'settings delete global $key');
       }
     }
-    await _tryShell(deviceId, 'wm set-multi-window-config --supportsNonResizable 0');
+    await _tryShell(deviceId, 'cmd window set-multi-window-config --supportsNonResizable 0 --respectsActivityMinWidthHeight -1 2>/dev/null || wm set-multi-window-config --supportsNonResizable 0 --respectsActivityMinWidthHeight -1');
     try {
       if (await file.exists()) await file.delete();
     } catch (_) {}

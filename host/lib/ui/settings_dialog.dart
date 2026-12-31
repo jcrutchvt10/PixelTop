@@ -402,10 +402,21 @@ class _SettingsDialogState extends State<SettingsDialog> {
           if (controller.deviceRooted) ...[
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
-              child: FilledButton.tonalIcon(
-                onPressed: controller.busy ? null : () => unawaited(controller.installKernelSuModule()),
-                icon: const Icon(Icons.admin_panel_settings_rounded, size: 18),
-                label: const Text('Install KernelSU AndroidDesktopWM Module'),
+              child: Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: controller.busy ? null : () => unawaited(controller.installKernelSuModule()),
+                    icon: const Icon(Icons.admin_panel_settings_rounded, size: 18),
+                    label: const Text('Install KernelSU AndroidDesktopWM Module'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: controller.busy ? null : () => unawaited(controller.enableTailscaleAdb()),
+                    icon: const Icon(Icons.hub_rounded, size: 18),
+                    label: const Text('Enable Tailscale Direct ADB (:5555)'),
+                  ),
+                ],
               ),
             ),
           ],

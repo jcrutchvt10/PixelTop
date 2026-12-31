@@ -644,7 +644,10 @@ class ScrcpyStreamClient {
         'CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server $serverVersion ${params.join(' ')}';
 
     note('spawning server: $shellCmd');
-    final proc = await Process.start(adbExe, ['-s', deviceId, 'shell', shellCmd]);
+    // When elevated priority is available (root / su), give scrcpy-server
+    // nice -n -10 priority to prevent frame drops under CPU load or screen off.
+    final execCmd = 'exec nice -n -10 $shellCmd 2>/dev/null || exec $shellCmd';
+    final proc = await Process.start(adbExe, ['-s', deviceId, 'shell', execCmd]);
     note('server spawned pid=${proc.pid}');
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     void forwardLog(String text) {
