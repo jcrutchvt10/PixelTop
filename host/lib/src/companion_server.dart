@@ -12,6 +12,8 @@ class CompanionServer {
     required this.onMessage,
     required this.onConnectionChanged,
     this.expectedToken = '',
+    this.expectedTokenProvider,
+    this.authTimeout = const Duration(seconds: 5),
   });
 
   final int port;
@@ -23,10 +25,16 @@ class CompanionServer {
   /// accepted. Checking here (not in the controller) means an unauthenticated
   /// peer can never reach the message handler at all.
   final String expectedToken;
+  final String Function()? expectedTokenProvider;
+  final Duration authTimeout;
+
+  String get _currentExpectedToken => (expectedTokenProvider?.call() ?? expectedToken).trim();
 
   HttpServer? _server;
   WebSocket? _socket;
+  final Set<WebSocket> _pendingSockets = {};
   bool get isConnected => _socket != null;
+  int? get boundPort => _server?.port;
 
   Future<void> start() async {
     if (_server != null) return;
@@ -40,6 +48,12 @@ class CompanionServer {
   }
 
   Future<void> stop() async {
+    for (final pending in _pendingSockets.toList()) {
+      try {
+        await pending.close(WebSocketStatus.goingAway, 'server stopping');
+      } catch (_) {}
+    }
+    _pendingSockets.clear();
     final socket = _socket;
     _socket = null;
     if (socket != null) {
@@ -72,37 +86,68 @@ class CompanionServer {
     }
 
     final socket = await WebSocketTransformer.upgrade(request, compression: CompressionOptions.compressionOff);
-    final previous = _socket;
-    if (previous != null) {
-      await previous.close(WebSocketStatus.goingAway, 'superseded by a newer companion connection');
-    }
-    _socket = socket;
+    final requiredToken = _currentExpectedToken;
+    var authenticated = requiredToken.isEmpty;
+    Timer? authTimer;
 
-    // The very first frame must authenticate before the connection is
-    // announced, so no command can arrive on an unverified socket.
-    var authenticated = expectedToken.isEmpty;
+    Future<void> promoteSocket() async {
+      final previous = _socket;
+      _socket = socket;
+      if (previous != null && !identical(previous, socket)) {
+        await previous.close(WebSocketStatus.goingAway, 'superseded by a newer companion connection');
+      }
+      onConnectionChanged(true);
+    }
+
+    if (authenticated) {
+      await promoteSocket();
+    } else {
+      _pendingSockets.add(socket);
+      authTimer = Timer(authTimeout, () {
+        if (!authenticated) {
+          _pendingSockets.remove(socket);
+          unawaited(socket.close(WebSocketStatus.policyViolation, 'auth timeout'));
+        }
+      });
+    }
+
     socket.listen(
-      (data) {
+      (data) async {
         final message = _decode(data);
         if (!authenticated) {
-          final isHello = message?['type']?.toString() == 'companion.hello';
-          final provided = message?['token']?.toString().trim() ?? '';
-          if (!isHello || !_tokensMatch(expectedToken, provided)) {
-            socket.close(WebSocketStatus.policyViolation, 'auth required');
-            return;
+          final currentRequired = _currentExpectedToken;
+          if (currentRequired.isEmpty) {
+            authTimer?.cancel();
+            _pendingSockets.remove(socket);
+            authenticated = true;
+            await promoteSocket();
+          } else {
+            final isHello = message?['type']?.toString() == 'companion.hello';
+            final provided = message?['token']?.toString().trim() ?? '';
+            if (!isHello || !_tokensMatch(currentRequired, provided)) {
+              authTimer?.cancel();
+              _pendingSockets.remove(socket);
+              await socket.close(WebSocketStatus.policyViolation, 'auth required');
+              return;
+            }
+            authTimer?.cancel();
+            _pendingSockets.remove(socket);
+            authenticated = true;
+            await promoteSocket();
           }
-          authenticated = true;
-          onConnectionChanged(true);
         }
         if (message != null) onMessage(message);
       },
-      onDone: () => _handleClosed(socket),
-      onError: (_) => _handleClosed(socket),
+      onDone: () {
+        authTimer?.cancel();
+        _handleClosed(socket);
+      },
+      onError: (_) {
+        authTimer?.cancel();
+        _handleClosed(socket);
+      },
       cancelOnError: true,
     );
-    if (authenticated) {
-      onConnectionChanged(true);
-    }
   }
 
   Map<String, dynamic>? _decode(dynamic data) {
@@ -127,6 +172,7 @@ class CompanionServer {
   }
 
   void _handleClosed(WebSocket socket) {
+    _pendingSockets.remove(socket);
     if (!identical(socket, _socket)) return;
     _socket = null;
     onConnectionChanged(false);

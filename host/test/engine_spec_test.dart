@@ -78,15 +78,18 @@ void main() {
       settings.audioEnabled = false;
     });
 
-    test('auto bitrate presets follow display size', () {
+    test('auto bitrate presets follow display size and hostDpr', () {
       expect(ScrcpyManager.bitrateFor(1024, 640), '8M');
       expect(ScrcpyManager.bitrateFor(1920, 1080), '12M');
       expect(ScrcpyManager.bitrateFor(2560, 1440), '16M');
+      expect(ScrcpyManager.bitrateFor(3840, 2160), '24M');
 
       settings.scrcpyBitrate = 'auto';
       settings.displayWidth = 1024;
       settings.displayHeight = 640;
       expect(manager.specForApp('SERIAL', 'p').args, contains('8M'));
+      // On a 200% HiDPI display, 1024x640 logical -> 2048x1280 physical -> 16M
+      expect(manager.specForApp('SERIAL', 'p', hostDpr: 2.0).args, contains('16M'));
 
       settings.scrcpyBitrate = '16M';
       expect(manager.specForApp('SERIAL', 'p').args, contains('16M'));
@@ -130,6 +133,33 @@ void main() {
       } finally {
         settings.displayDensity = prev;
       }
+    });
+  });
+
+  group('desktop mode spec (scrcpy 5.2 --vd-desktop-mode)', () {
+    test('uses vd-desktop-mode and never --no-vd-system-decorations', () {
+      final spec = manager.specForDesktop('SERIAL');
+      expect(spec.args, contains('--vd-desktop-mode'));
+      // The engine refuses to start when both are present.
+      expect(spec.args, isNot(contains('--no-vd-system-decorations')));
+      expect(spec.args.join(' '), contains('--new-display='));
+      expect(spec.title, 'AndroidDesktop|desktop');
+    });
+
+    test('keeps phone-parallel invariants', () {
+      final spec = manager.specForDesktop('SERIAL');
+      expect(spec.args, contains('--no-clipboard-autosync'));
+      expect(spec.args, isNot(contains('--stay-awake')));
+      expect(spec.args, contains('--no-vd-destroy-content'));
+      expect(spec.args, contains('--keyboard=sdk'));
+      expect(spec.args, contains('--raw-key-events'));
+    });
+
+    test('starts at a desktop-scale virtual display', () {
+      final spec = manager.specForDesktop('SERIAL');
+      final size = RegExp(r'--new-display=(\d+)x(\d+)').firstMatch(spec.args.join(' '))!;
+      expect(int.parse(size.group(1)!), greaterThanOrEqualTo(1280));
+      expect(int.parse(size.group(2)!), greaterThanOrEqualTo(720));
     });
   });
 

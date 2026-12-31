@@ -1,0 +1,7 @@
+# KernelSU module: Android Desktop windowing defaults
+id=androiddesktop_wm
+name=Android Desktop WM defaults
+version=v1.0.0
+versionCode=1
+author=Android Desktop project
+description=Boot-time window-manager defaults for Android Desktop virtual displays. Writes the same four globals the host app writes per session, and restores them on removal.

@@ -3,9 +3,12 @@ package com.androidex.companion
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
+import android.os.Build
 import org.json.JSONObject
+import java.lang.reflect.Method
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Polls UsageStats for the latest foreground activity per display and
@@ -13,38 +16,50 @@ import org.json.JSONObject
  * is focused on the phone (display 0) and on each virtual display without
  * scraping `dumpsys activity`.
  *
- * Requires PACKAGE_USAGE_STATS (granted zero-touch by the host via
- * `pm grant`). Without it queryEvents returns nothing and this stays quiet.
+ * Requires Android 14+ (UsageEvents.Event.getDisplayId) and PACKAGE_USAGE_STATS.
  */
 class DisplayFocusReporter(
     private val context: Context,
     private val send: (JSONObject) -> Boolean,
 ) {
-    private val handler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "DisplayFocusReporter").apply { isDaemon = true }
+    }
+    private var pollFuture: ScheduledFuture<*>? = null
+    @Volatile
     private var running = false
     private val latestByDisplay = mutableMapOf<Int, Pair<String, Long>>()
 
-    private val poll = object : Runnable {
-        override fun run() {
-            if (!running) return
-            try {
-                report()
-            } catch (e: Exception) {
-                // Stats unavailable (permission revoked etc.): retry next tick.
-            }
-            handler.postDelayed(this, POLL_MS)
-        }
-    }
-
     fun start() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        if (displayIdMethod == null) return
         if (running) return
         running = true
-        handler.post(poll)
+        pollFuture = executor.scheduleWithFixedDelay(
+            {
+                if (!running) return@scheduleWithFixedDelay
+                try {
+                    report()
+                } catch (_: Exception) {
+                    // Stats unavailable (permission revoked etc.): retry next tick.
+                }
+            },
+            0L,
+            POLL_MS,
+            TimeUnit.MILLISECONDS,
+        )
     }
 
     fun stop() {
         running = false
-        handler.removeCallbacks(poll)
+        pollFuture?.cancel(false)
+        pollFuture = null
+        executor.execute { latestByDisplay.clear() }
+    }
+
+    fun shutdown() {
+        stop()
+        executor.shutdownNow()
     }
 
     private fun report() {
@@ -62,6 +77,7 @@ class DisplayFocusReporter(
             }
             val pkg = ev.packageName ?: continue
             val display = displayIdOf(ev)
+            if (display < 0) continue
             val prev = changed[display] ?: latestByDisplay[display]
             if (prev == null || ev.timeStamp >= prev.second) {
                 changed[display] = pkg to ev.timeStamp
@@ -76,10 +92,10 @@ class DisplayFocusReporter(
     }
 
     private fun displayIdOf(ev: UsageEvents.Event): Int {
-        // getDisplayId() exists on API 34+; reflection keeps older builds safe.
+        val method = displayIdMethod ?: return -1
         return try {
-            ev.javaClass.getMethod("getDisplayId").invoke(ev) as Int
-        } catch (e: Exception) {
+            method.invoke(ev) as Int
+        } catch (_: Exception) {
             -1
         }
     }
@@ -87,5 +103,13 @@ class DisplayFocusReporter(
     companion object {
         private const val POLL_MS = 2000L
         private const val WINDOW_MS = 15000L
+
+        private val displayIdMethod: Method? by lazy {
+            try {
+                UsageEvents.Event::class.java.getMethod("getDisplayId")
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }

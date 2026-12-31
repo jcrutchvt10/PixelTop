@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:androidex_host/src/companion_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -106,6 +109,36 @@ void main() {
       state.setConnected(true);
       state.setConnected(false);
       expect(state.displayFocus, isEmpty);
+    });
+
+    test('caches decoded media artwork and parses notification big_text/sub_text', () {
+      final state = CompanionState();
+      final encoded = base64Encode(Uint8List.fromList([1, 2, 3, 4]));
+      state.updateFromMessage({
+        'type': 'media.state',
+        'package': 'com.spotify.music',
+        'title': 'Song',
+        'playing': true,
+        'artwork_base64': encoded,
+      });
+      final firstBytes = state.primaryMediaSession!.artworkBytes;
+      final secondBytes = state.primaryMediaSession!.artworkBytes;
+      expect(firstBytes, isNotNull);
+      expect(identical(firstBytes, secondBytes), isTrue);
+
+      state.updateFromMessage({
+        'type': 'notification',
+        'key': 'k-big',
+        'package': 'com.example.chat',
+        'id': 9,
+        'title': 'Bob',
+        'text': 'Short',
+        'big_text': 'Full expanded message body',
+        'sub_text': 'Work',
+      });
+      final notif = state.notifications.firstWhere((n) => n.key == 'k-big');
+      expect(notif.bigText, 'Full expanded message body');
+      expect(notif.subText, 'Work');
     });
   });
 }

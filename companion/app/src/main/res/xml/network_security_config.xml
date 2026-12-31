@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
     <!--
-      The bridge speaks cleartext WebSocket, but only to the host over the
-      adb reverse tunnel (127.0.0.1) or an explicitly configured LAN host.
-      Everything else stays subject to the platform default (no cleartext).
+      The bridge speaks cleartext WebSocket solely to the host over the
+      adb reverse tunnel (127.0.0.1 / localhost). All other cleartext
+      traffic stays blocked; non-loopback hosts must use wss://.
     -->
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">

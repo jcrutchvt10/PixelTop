@@ -83,7 +83,13 @@ class MediaBridge(private val context: Context, private val send: (JSONObject) -
         controllers.clear()
     }
 
-    private fun refresh(sessions: List<MediaController>? = null) {
+    fun syncAll() {
+        handler.post {
+            if (started) refresh(forceArtwork = true)
+        }
+    }
+
+    private fun refresh(sessions: List<MediaController>? = null, forceArtwork: Boolean = false) {
         val service = manager ?: return
         val active = try {
             sessions ?: service.getActiveSessions(component)
@@ -120,26 +126,28 @@ class MediaBridge(private val context: Context, private val send: (JSONObject) -
                 controllers[packageName] = ControllerEntry(controller, callback)
                 sendState(controller, includeArtwork = true)
             } else {
-                sendState(controller, includeArtwork = false)
+                sendState(controller, includeArtwork = forceArtwork)
             }
         }
     }
 
     fun command(action: String, packageName: String? = null) {
-        val entry = packageName?.let { controllers[it] } ?: controllers.values.firstOrNull() ?: return
-        val controller = entry.controller
-        val controls = controller.transportControls
-        when (action) {
-            "media.play" -> controls.play()
-            "media.pause" -> controls.pause()
-            "media.playpause" -> {
-                val state = controller.playbackState?.state
-                if (state == PlaybackState.STATE_PLAYING) controls.pause() else controls.play()
+        handler.post {
+            val entry = packageName?.let { controllers[it] } ?: controllers.values.firstOrNull() ?: return@post
+            val controller = entry.controller
+            val controls = controller.transportControls
+            when (action) {
+                "media.play" -> controls.play()
+                "media.pause" -> controls.pause()
+                "media.playpause" -> {
+                    val state = controller.playbackState?.state
+                    if (state == PlaybackState.STATE_PLAYING) controls.pause() else controls.play()
+                }
+                "media.next" -> controls.skipToNext()
+                "media.prev" -> controls.skipToPrevious()
             }
-            "media.next" -> controls.skipToNext()
-            "media.prev" -> controls.skipToPrevious()
+            handler.postDelayed({ sendState(controller, includeArtwork = false) }, 250L)
         }
-        handler.postDelayed({ sendState(controller, includeArtwork = false) }, 250L)
     }
 
     private fun callbackFor(controller: MediaController): MediaController.Callback {
@@ -197,10 +205,16 @@ class MediaBridge(private val context: Context, private val send: (JSONObject) -
             ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: return null
         val scaled = scaleToMax(bitmap, 512)
-        val output = ByteArrayOutputStream()
-        if (!scaled.compress(Bitmap.CompressFormat.JPEG, 70, output)) return null
-        val encoded = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
-        return encoded.takeIf { it.length <= 1_500_000 }
+        return try {
+            val output = ByteArrayOutputStream()
+            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 70, output)) return null
+            val encoded = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+            encoded.takeIf { it.length <= 1_500_000 }
+        } finally {
+            if (scaled !== bitmap) {
+                scaled.recycle()
+            }
+        }
     }
 
     private fun scaleToMax(bitmap: Bitmap, maxDimension: Int): Bitmap {

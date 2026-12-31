@@ -8,13 +8,15 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 class DexNotificationListenerService : NotificationListenerService() {
 
     private val tag = "DexNotificationListener"
 
     /** key -> (reply PendingIntent, RemoteInput result key) for notifications with a free-form reply action. */
-    private val replyActions = HashMap<String, Pair<PendingIntent, String>>()
+    private val replyActions = ConcurrentHashMap<String, Pair<PendingIntent, String>>()
+    private val appLabels = ConcurrentHashMap<String, String>()
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -22,14 +24,37 @@ class DexNotificationListenerService : NotificationListenerService() {
         DexConnectionService.send(
             JSONObject().put("type", "listener.connected")
         )
+        syncActive()
     }
 
     override fun onListenerDisconnected() {
         Log.w(tag, "notification listener disconnected (permission revoked or service rebound)")
+        replyActions.clear()
         DexConnectionService.send(
             JSONObject().put("type", "listener.disconnected")
         )
         super.onListenerDisconnected()
+    }
+
+    fun syncActive() {
+        val active = try {
+            activeNotifications
+        } catch (e: Exception) {
+            Log.w(tag, "activeNotifications failed: ${e.message}")
+            null
+        } ?: return
+        for (sbn in active) {
+            sendNotification(sbn, removed = false)
+        }
+    }
+
+    fun cancelByKey(key: String) {
+        replyActions.remove(key)
+        try {
+            cancelNotification(key)
+        } catch (e: Exception) {
+            Log.w(tag, "cancelNotification($key) failed: ${e.message}")
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
@@ -103,6 +128,10 @@ class DexNotificationListenerService : NotificationListenerService() {
         val extras: Bundle? = notification.extras
         val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.take(256)
         val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.take(512)
+        val bigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)
+            ?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.take(1024)
+        val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)
+            ?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.take(256)
 
         val replyAction = if (removed) null else findReplyAction(notification)
         if (replyAction != null) replyActions[sbn.key] = replyAction
@@ -120,15 +149,17 @@ class DexNotificationListenerService : NotificationListenerService() {
             .put("category", notification.category ?: JSONObject.NULL)
             .also { if (sbn.groupKey != null) it.put("group", sbn.groupKey) }
             .put("replyable", replyAction != null)
-        val appLabel = appLabelFor(sbn.packageName)
-        if (appLabel != null) {
-            message.put("app_label", appLabel)
-        }
         if (removed) {
             message.put("text", JSONObject.NULL)
         } else {
+            val appLabel = appLabelFor(sbn.packageName)
+            if (appLabel != null) {
+                message.put("app_label", appLabel)
+            }
             message.put("title", title ?: JSONObject.NULL)
             message.put("text", text ?: JSONObject.NULL)
+            if (bigText != null) message.put("big_text", bigText)
+            if (subText != null) message.put("sub_text", subText)
         }
 
         if (!DexConnectionService.send(message)) {
@@ -137,10 +168,11 @@ class DexNotificationListenerService : NotificationListenerService() {
     }
 
     private fun appLabelFor(packageName: String): String? {
+        appLabels[packageName]?.let { return it }
         return try {
             val pm = packageManager
             val label = pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
-            if (label.isBlank()) null else label
+            if (label.isBlank()) null else label.also { appLabels[packageName] = it }
         } catch (_: Exception) {
             null
         }
@@ -153,6 +185,10 @@ class DexNotificationListenerService : NotificationListenerService() {
         fun reply(key: String, text: String): Boolean = instance?.reply(key, text) ?: false
 
         fun clearAllNotifications() { instance?.clearAll() }
+
+        fun cancelNotificationByKey(key: String) { instance?.cancelByKey(key) }
+
+        fun syncActiveNotifications() { instance?.syncActive() }
     }
 
     override fun onCreate() {

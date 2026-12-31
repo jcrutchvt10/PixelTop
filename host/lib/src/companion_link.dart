@@ -33,7 +33,7 @@ class CompanionLink {
         port: CompanionServer.defaultPort,
         onMessage: onMessage,
         onConnectionChanged: _handleConnectionChanged,
-        expectedToken: DesktopSettingsService.instance.companionAuthToken.trim(),
+        expectedTokenProvider: () => DesktopSettingsService.instance.companionAuthToken.trim(),
       );
       await server.start();
       _server = server;
@@ -43,6 +43,15 @@ class CompanionLink {
     } catch (e) {
       error = 'Companion server failed to start: $e';
     }
+  }
+
+  Future<void> restart() async {
+    _pingTimer?.cancel();
+    _reconnectTimer?.cancel();
+    final server = _server;
+    _server = null;
+    await server?.stop();
+    await start();
   }
 
   Future<bool> send(Map<String, dynamic> message) async {
@@ -80,7 +89,10 @@ class CompanionLink {
 
   void scheduleReconnect(Future<void> Function() reconnect) {
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 3), () {
+    // Exponential backoff (3s -> 6s -> 12s -> 24s -> 60s cap) so an offline
+    // companion does not spam `am start-foreground-service` every minute.
+    final delaySecs = (3 * (1 << reconnectAttempts.clamp(0, 4))).clamp(3, 60);
+    _reconnectTimer = Timer(Duration(seconds: delaySecs), () {
       if (!state.connected) {
         unawaited(reconnect());
       }

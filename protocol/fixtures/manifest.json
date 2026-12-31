@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "about": "Wire-protocol contract fixtures. Both sides' test suites validate every fixture against this manifest, so a renamed field, a changed version, or an undocumented extra key fails CI on the side that changed. See docs/PROTOCOL.md for prose.",
   "kinds": [
     "string",
@@ -202,8 +202,20 @@
       "optional": {
         "category": "string",
         "app_label": "string",
-        "group": "string"
+        "group": "string",
+        "big_text": "string",
+        "sub_text": "string"
       }
+    },
+    {
+      "fixture": "notification.cancel.json",
+      "type": "notification.cancel",
+      "direction": "host-to-companion",
+      "required": {
+        "type": "string",
+        "key": "string"
+      },
+      "optional": {}
     },
     {
       "fixture": "notification.clear_all.json",
@@ -233,7 +245,21 @@
         "type": "string",
         "text": "string"
       },
-      "optional": {}
+      "optional": {
+        "nonce": "string"
+      }
+    },
+    {
+      "fixture": "clipboard.ack.json",
+      "type": "clipboard.ack",
+      "direction": "companion-to-host",
+      "required": {
+        "type": "string",
+        "ok": "bool"
+      },
+      "optional": {
+        "nonce": "string"
+      }
     },
     {
       "fixture": "battery_small.json",

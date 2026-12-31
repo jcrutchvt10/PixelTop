@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../src/app_icon_service.dart';
 import '../src/desktop_settings_service.dart';
 import '../src/dex_controller.dart';
+import '../src/scrcpy_manager.dart';
 import '../src/app_prefs_service.dart';
 import 'companion_overlays.dart';
 import 'desktop_widgets.dart';
@@ -180,13 +182,38 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
     );
   }
 
+  void _closeWindowFromShell(RunningWindow window) {
+    final package = window.package;
+    if (package != null &&
+        (HardwareKeyboard.instance.isShiftPressed || controller.shouldQuitOnClose(package))) {
+      controller.quitApp(package);
+    } else {
+      controller.closeWindow(window.id);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        return Scaffold(
-          body: Stack(
+        return CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.keyV, control: true, shift: true): () =>
+                unawaited(controller.pasteToFocusedWindow()),
+            const SingleActivator(LogicalKeyboardKey.keyC, control: true, shift: true): () =>
+                unawaited(controller.copyFromFocusedWindow()),
+            const SingleActivator(LogicalKeyboardKey.tab, control: true): () =>
+                controller.cycleFocusedWindow(),
+            const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): () =>
+                controller.cycleFocusedWindow(reverse: true),
+            const SingleActivator(LogicalKeyboardKey.keyQ, control: true): () {
+              final w = controller.focusedWindow;
+              if (w != null) _closeWindowFromShell(w);
+            },
+          },
+          child: Scaffold(
+            body: Stack(
             fit: StackFit.expand,
             children: [
               const _Wallpaper(),
@@ -199,17 +226,26 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                     children: [
                       Padding(
                         padding: const EdgeInsets.fromLTRB(18, 14, 18, 0),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            SizedBox(width: 390, child: _SearchPanel(onSearch: (query) {
-                              controller.setQuery(query);
-                              setState(() => _drawerOpen = true);
-                              _updateOverlayState();
-                            })),
-                            const Spacer(),
-                            const _TickingAnalogClock(),
-                          ],
+                        child: LayoutBuilder(
+                          builder: (context, topConstraints) {
+                            final searchWidth = (topConstraints.maxWidth * 0.34).clamp(240.0, 390.0);
+                            final clockSize = (MediaQuery.sizeOf(context).shortestSide * 0.16).clamp(96.0, 148.0);
+                            return Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SizedBox(
+                                  width: searchWidth,
+                                  child: _SearchPanel(onSearch: (query) {
+                                    controller.setQuery(query);
+                                    setState(() => _drawerOpen = true);
+                                    _updateOverlayState();
+                                  }),
+                                ),
+                                const Spacer(),
+                                _TickingAnalogClock(size: clockSize),
+                              ],
+                            );
+                          },
                         ),
                       ),
                       Expanded(
@@ -242,6 +278,7 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                     _updateOverlayState();
                   },
                   onMirror: controller.mirrorPhone,
+                  onDesktopMode: controller.toggleDesktopSession,
                   onSettings: () async {
                     setState(() => _settingsOpen = true);
                     _updateOverlayState();
@@ -262,6 +299,7 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                     setState(() => _companionOverlay = CompanionOverlayKind.notifications);
                     _updateOverlayState();
                   },
+                  onCloseWindow: _closeWindowFromShell,
                 ),
               ),
               if (controller.showCompanionReconnect)
@@ -303,6 +341,7 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                 ),
             ],
           ),
+          ),
         );
       },
     );
@@ -320,7 +359,9 @@ class _TaskConflictResult {
 /// Self-ticking analog clock. Isolated so the 1 Hz tick rebuilds only this
 /// widget, not the whole shell (including the embedded-window layer).
 class _TickingAnalogClock extends StatefulWidget {
-  const _TickingAnalogClock();
+  const _TickingAnalogClock({this.size = 148});
+
+  final double size;
 
   @override
   State<_TickingAnalogClock> createState() => _TickingAnalogClockState();
@@ -343,7 +384,7 @@ class _TickingAnalogClockState extends State<_TickingAnalogClock> {
 
   @override
   Widget build(BuildContext context) {
-    return AnalogClock(now: _now);
+    return AnalogClock(now: _now, size: widget.size);
   }
 }
 
@@ -469,7 +510,13 @@ class _SearchPanel extends StatelessWidget {
               style: const TextStyle(color: Colors.white, fontSize: 18),
             ),
           ),
-          const Icon(Icons.mic_none_rounded, color: Colors.white54),
+          IconButton(
+            tooltip: 'Open app drawer',
+            onPressed: () => onSearch(''),
+            icon: const Icon(Icons.apps_rounded, color: Colors.white54, size: 20),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(),
+          ),
         ],
       ),
     );
@@ -485,17 +532,46 @@ class _DesktopIcons extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final apps = _desktopApps(controller);
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Padding(
-        padding: const EdgeInsets.only(left: 28, bottom: 20),
-        child: Wrap(
-          direction: Axis.vertical,
-          spacing: 4,
-          runSpacing: 12,
-          children: apps.map((app) => AppIconTile(app: app, onLaunch: () => onLaunch(app))).toList(),
-        ),
-      ),
+    return ListenableBuilder(
+      listenable: DesktopSettingsService.instance,
+      builder: (context, _) {
+        final tileSize = 86 * DesktopSettingsService.instance.iconScale;
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.only(left: 28, bottom: 20),
+            child: Wrap(
+              direction: Axis.vertical,
+              spacing: 4,
+              runSpacing: 12,
+              children: apps
+                  .map(
+                    (app) => GestureDetector(
+                      onSecondaryTapDown: (d) async {
+                        final pinned = DesktopSettingsService.instance.isPinned(app.package);
+                        final overlayBox = Overlay.of(context).context.findRenderObject() as RenderBox;
+                        final choice = await showMenu<String>(
+                          context: context,
+                          position: RelativeRect.fromRect(d.globalPosition & const Size(48, 48), Offset.zero & overlayBox.size),
+                          items: [
+                            PopupMenuItem(
+                              value: 'pin',
+                              child: Text(pinned ? 'Unpin from desktop' : 'Pin to desktop'),
+                            ),
+                          ],
+                        );
+                        if (choice == 'pin') {
+                          unawaited(DesktopSettingsService.instance.togglePinned(app.package));
+                        }
+                      },
+                      child: AppIconTile(app: app, size: tileSize, onLaunch: () => onLaunch(app)),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -509,12 +585,20 @@ class _DesktopIcons extends StatelessWidget {
     final picked = <AppEntry>[];
     final pickedPackages = <String>{};
     final knownPackages = all.map((a) => a.package).toSet();
+    final openPackages = controller.openWindows.map((w) => w.package).whereType<String>().toSet();
     final relevant = <String>{
-      ...controller.openWindows.map((w) => w.package).whereType<String>(),
+      ...openPackages,
       ...controller.appLocations.keys,
     }.intersection(knownPackages).toList()
       ..sort();
     final byPackage = {for (final a in all) a.package: a};
+    // User-pinned apps always appear first in pinned order.
+    for (final package in DesktopSettingsService.instance.pinnedPackages) {
+      final app = byPackage[package];
+      if (app != null && pickedPackages.add(package)) {
+        picked.add(app);
+      }
+    }
     for (final package in relevant) {
       final app = byPackage[package];
       if (app != null && pickedPackages.add(package)) {
@@ -523,8 +607,8 @@ class _DesktopIcons extends StatelessWidget {
     }
     final remaining = all.where((a) => !pickedPackages.contains(a.package)).toList()
       ..sort((a, b) {
-        final aOpen = controller.openWindows.any((w) => w.package == a.package) ? 0 : 1;
-        final bOpen = controller.openWindows.any((w) => w.package == b.package) ? 0 : 1;
+        final aOpen = openPackages.contains(a.package) ? 0 : 1;
+        final bOpen = openPackages.contains(b.package) ? 0 : 1;
         if (aOpen != bOpen) return aOpen - bOpen;
         return a.label.toLowerCase().compareTo(b.label.toLowerCase());
       });
@@ -611,34 +695,43 @@ class _DesktopDock extends StatelessWidget {
     required this.showLog,
     required this.onToggleDrawer,
     required this.onMirror,
+  required this.onDesktopMode,
     required this.onSettings,
     required this.onRefresh,
     required this.onPair,
     required this.onToggleLog,
     required this.onOpenMedia,
     required this.onOpenNotifications,
+    required this.onCloseWindow,
   });
 
   final DexController controller;
   final bool showLog;
   final VoidCallback onToggleDrawer;
   final Future<void> Function() onMirror;
+  final Future<void> Function() onDesktopMode;
   final Future<void> Function() onSettings;
   final Future<void> Function() onRefresh;
   final Future<void> Function() onPair;
   final VoidCallback onToggleLog;
   final VoidCallback onOpenMedia;
   final VoidCallback onOpenNotifications;
+  final ValueChanged<RunningWindow> onCloseWindow;
 
   @override
   Widget build(BuildContext context) {
     final windows = controller.openWindows;
     final focusedDisplayReady = controller.focusedWindow?.virtualDisplayId != null;
+    final screenW = MediaQuery.sizeOf(context).width;
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.25);
+    final compact = screenW < 1080;
+    final dockHeight = (64.0 * textScale).roundToDouble();
+    final gap = compact ? 4.0 : 10.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
+      padding: EdgeInsets.fromLTRB(compact ? 10 : 18, 0, compact ? 10 : 18, 12),
       child: Container(
-        height: 66,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
+        height: dockHeight,
+        padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 10),
         decoration: BoxDecoration(
           color: const Color(0xD1121823),
           borderRadius: BorderRadius.circular(18),
@@ -648,16 +741,47 @@ class _DesktopDock extends StatelessWidget {
         child: Row(
           children: [
             _DockButton(tooltip: 'Apps', icon: Icons.apps_rounded, onPressed: onToggleDrawer),
-            _DockButton(tooltip: 'Refresh devices', icon: controller.busy ? null : Icons.refresh_rounded, spinning: controller.busy, onPressed: onRefresh),
-            _DockButton(tooltip: 'Mirror phone (view-only by default)', icon: Icons.screen_share_rounded, onPressed: onMirror),
+            if (!compact) ...[
+              _DockButton(tooltip: 'Refresh devices', icon: controller.busy ? null : Icons.refresh_rounded, spinning: controller.busy, onPressed: onRefresh),
+              _DockButton(tooltip: 'Mirror phone (view-only by default)', icon: Icons.screen_share_rounded, onPressed: onMirror),
+            ],
+            _DockButton(tooltip: 'Full Android desktop (DeX) - opens/focuses one desktop; apps launch inside it', icon: Icons.desktop_windows_rounded, onPressed: onDesktopMode),
             _DockButton(tooltip: 'Desktop settings', icon: Icons.settings_rounded, onPressed: onSettings),
-            _DockButton(tooltip: 'Pair wireless debugging', icon: Icons.qr_code_2_rounded, onPressed: onPair),
-            _DockButton(tooltip: showLog ? 'Hide engine log' : 'Show engine log', icon: Icons.terminal_rounded, onPressed: onToggleLog),
+            if (!compact) ...[
+              _DockButton(tooltip: 'Pair wireless debugging', icon: Icons.qr_code_2_rounded, onPressed: onPair),
+              _DockButton(tooltip: showLog ? 'Hide engine log' : 'Show engine log', icon: Icons.terminal_rounded, onPressed: onToggleLog),
+            ] else
+              PopupMenuButton<String>(
+                tooltip: 'More tools',
+                icon: const Icon(Icons.more_vert_rounded, color: Colors.white70, size: 20),
+                onSelected: (value) {
+                  switch (value) {
+                    case 'refresh':
+                      onRefresh();
+                      break;
+                    case 'mirror':
+                      onMirror();
+                      break;
+                    case 'pair':
+                      onPair();
+                      break;
+                    case 'log':
+                      onToggleLog();
+                      break;
+                  }
+                },
+                itemBuilder: (context) => [
+                  const PopupMenuItem(value: 'refresh', child: Text('Refresh devices')),
+                  const PopupMenuItem(value: 'mirror', child: Text('Mirror phone')),
+                  const PopupMenuItem(value: 'pair', child: Text('Pair wireless debugging')),
+                  PopupMenuItem(value: 'log', child: Text(showLog ? 'Hide engine log' : 'Show engine log')),
+                ],
+              ),
             _DockButton(tooltip: 'Media', icon: Icons.graphic_eq_rounded, onPressed: onOpenMedia),
             _NotificationButton(count: controller.companion.notificationCount, onPressed: onOpenNotifications),
-            const SizedBox(width: 10),
+            SizedBox(width: gap),
             Container(width: 1, height: 34, color: Colors.white12),
-            const SizedBox(width: 10),
+            SizedBox(width: gap),
             // Android navigation for the focused app window. Injected per
             // display (input -d N), so it never touches the phone's own app.
             _DockButton(
@@ -682,22 +806,31 @@ class _DesktopDock extends StatelessWidget {
               icon: Icons.content_paste_rounded,
               onPressed: focusedDisplayReady ? () => controller.pasteToFocusedWindow() : null,
             ),
-            const SizedBox(width: 10),
+            SizedBox(width: gap),
             Container(width: 1, height: 34, color: Colors.white12),
-            const SizedBox(width: 10),
-            ...windows.take(8).map((window) => Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: _WindowChip(
-                    label: friendlyLabel(window.package ?? 'app'),
-                    detail: window.virtualDisplayId == null ? 'Starting…' : 'Display ${window.virtualDisplayId}',
-                    iconBytes: window.package == null ? null : AppIconService.instance.getIconBytes(window.package!),
-                    focused: controller.focusedWindowId == window.id,
-                    onTap: () => controller.setFocusedWindow(window.id),
-                    onClose: () => controller.closeWindow(window.id),
-                  ),
-                )),
-            if (windows.length > 8) Text('+${windows.length - 8}', style: const TextStyle(color: Colors.white60)),
-            const Spacer(),
+            SizedBox(width: gap),
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final window in windows)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: _WindowChip(
+                          label: friendlyLabel(window.package ?? 'app'),
+                          detail: window.virtualDisplayId == null ? 'Starting…' : 'Display ${window.virtualDisplayId}',
+                          iconBytes: window.package == null ? null : AppIconService.instance.getIconBytes(window.package!),
+                          focused: controller.focusedWindowId == window.id,
+                          onTap: () => controller.setFocusedWindow(window.id),
+                          onClose: () => onCloseWindow(window),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
             _NetworkStatus(controller: controller),
             const SizedBox(width: 8),
             _TrayStatus(controller: controller),
@@ -734,17 +867,30 @@ class _DockClock extends StatefulWidget {
 
 class _DockClockState extends State<_DockClock> {
   DateTime _now = DateTime.now();
+  Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted) {
-        timer.cancel();
-        return;
-      }
+    _scheduleNextTick();
+  }
+
+  void _scheduleNextTick() {
+    final now = DateTime.now();
+    // Dock clock displays HH:MM, so align ticks to minute boundaries rather
+    // than forcing a full frame every second.
+    final delayMs = math.max(1000, (60 - now.second) * 1000 - now.millisecond + 20);
+    _timer = Timer(Duration(milliseconds: delayMs), () {
+      if (!mounted) return;
       setState(() => _now = DateTime.now());
+      _scheduleNextTick();
     });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 
   static String _two(int value) => value.toString().padLeft(2, '0');

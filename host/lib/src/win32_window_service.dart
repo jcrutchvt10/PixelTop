@@ -92,6 +92,8 @@ class Win32WindowService {
   static final _getCurrentThreadId = _kernel32.lookupFunction<_GetCurrentThreadIdNative, _GetCurrentThreadId>('GetCurrentThreadId');
   static final _getLastError = _kernel32.lookupFunction<_GetLastErrorNative, _GetLastError>('GetLastError');
   static final _isWindow = _user32.lookupFunction<_IsWindowNative, _IsWindow>('IsWindow');
+  static final _enableWindow = _user32.lookupFunction<_EnableWindowNative, _EnableWindow>('EnableWindow');
+  static final _windowFromPoint = _user32.lookupFunction<_WindowFromPointNative, _WindowFromPoint>('WindowFromPoint');
   static final _getCurrentProcessId = _kernel32.lookupFunction<_GetCurrentProcessIdNative, _GetCurrentProcessId>('GetCurrentProcessId');
   static final _getSystemMetrics = _user32.lookupFunction<_GetSystemMetricsNative, _GetSystemMetrics>('GetSystemMetrics');
   static final _isIconic = _user32.lookupFunction<_IsIconicNative, _IsIconic>('IsIconic');
@@ -136,6 +138,16 @@ class Win32WindowService {
   }
 
   static int currentProcessId() => _getCurrentProcessId();
+
+  static bool setWindowEnabled(int hwnd, bool enabled) {
+    if (!isSupported || hwnd == 0 || !isLiveChild(hwnd)) return false;
+    return _enableWindow(hwnd, enabled ? 1 : 0) != 0;
+  }
+
+  static bool bringWindowToForeground(int hwnd) {
+    if (!isSupported || hwnd == 0 || !isLiveChild(hwnd)) return false;
+    return _setForegroundWindow(hwnd) != 0;
+  }
 
   static int? _cachedHostHwnd;
 
@@ -582,9 +594,34 @@ class Win32WindowService {
     }
     if (nCode >= 0 && (wParam == _wmLButtonDown || wParam == _wmRButtonDown) && _focusRects.isNotEmpty) {
       final info = Pointer<_MsllHookStruct>.fromAddress(lParam).ref;
+      int? hitRoot;
+      int hitHwnd = 0;
+      final pt = ffi.calloc<_Point>();
+      try {
+        pt.ref
+          ..x = info.x
+          ..y = info.y;
+        hitHwnd = _windowFromPoint(pt.ref);
+        if (hitHwnd != 0) {
+          hitRoot = _getAncestor(hitHwnd, _gaRoot);
+          if (hitRoot == 0) hitRoot = hitHwnd;
+        }
+      } finally {
+        ffi.calloc.free(pt);
+      }
       for (final entry in _focusRects.entries) {
         final r = entry.value;
         if (info.x >= r[0] && info.x < r[2] && info.y >= r[1] && info.y < r[3]) {
+          // Only steal focus if the visible window at the cursor actually
+          // belongs to this embedded child / host window (avoid stealing focus
+          // when clicking an overlapping window above Android Desktop).
+          if (hitHwnd != 0 && hitHwnd != entry.key) {
+            final targetRoot = _getAncestor(entry.key, _gaRoot);
+            final expectedRoot = targetRoot != 0 ? targetRoot : entry.key;
+            if (hitRoot != null && hitRoot != expectedRoot) {
+              continue;
+            }
+          }
           // Record only; the focus transfer itself happens outside the hook
           // (see takePendingFocus). A one-shot timer runs it right after the
           // hook returns, so no perpetual polling timer is needed.
@@ -710,6 +747,12 @@ typedef _GetLastError = int Function();
 
 typedef _IsWindowNative = Int32 Function(IntPtr hWnd);
 typedef _IsWindow = int Function(int hWnd);
+
+typedef _EnableWindowNative = Int32 Function(IntPtr hWnd, Int32 bEnable);
+typedef _EnableWindow = int Function(int hWnd, int bEnable);
+
+typedef _WindowFromPointNative = IntPtr Function(_Point point);
+typedef _WindowFromPoint = int Function(_Point point);
 
 typedef _GetCurrentProcessIdNative = Uint32 Function();
 typedef _GetCurrentProcessId = int Function();

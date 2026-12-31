@@ -63,6 +63,12 @@ class AppPrefsService {
     return v is bool ? v : null;
   }
 
+  /// When true, ignores the app's manifest portrait lock and lets the virtual
+  /// display fill the entire desktop window in landscape/responsive layout.
+  bool fillWindow(String package) => _prefs[package]?['fill_window'] == true;
+
+  Future<void> setFillWindow(String package, bool value) => _update(package, 'fill_window', value);
+
   Future<void> setImePolicy(String package, String? value) => _update(package, 'ime', value ?? '');
 
   Future<void> setAudioEnabled(String package, bool? value) => _update(package, 'audio', value ?? '');

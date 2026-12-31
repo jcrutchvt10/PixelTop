@@ -1,0 +1,17 @@
+PackageIdentifier: AndroidDesktop.AndroidDesktop
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Android Desktop Contributors
+PublisherUrl: https://github.com/REPLACE_ME/AndroidDexOpen
+PackageName: Android Desktop
+PackageUrl: https://github.com/REPLACE_ME/AndroidDexOpen
+License: Apache-2.0
+LicenseUrl: https://github.com/REPLACE_ME/AndroidDexOpen/blob/master/NOTICE
+ShortDescription: Android apps in desktop windows on Windows, backed by scrcpy and an optional companion app.
+Description: |
+  Android Desktop is a clean-room rebuild of the Samsung DeX experience for Windows:
+  Android apps run in resizable desktop windows on your PC, driven by a scrcpy
+  fork, with an optional companion Android app for notifications and media.
+Moniker: androiddesktop
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

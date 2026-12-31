@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'adb_client.dart';
 import 'app_data_paths.dart';
@@ -69,23 +68,10 @@ class VirtualDisplayPolicy {
   /// written at most once per session per device — not on every refresh and
   /// every launch.
   final _defaultsApplied = <String>{};
-
-  File _snapshotFile(String deviceId) {
-    final dir = _appDataDir();
-    final safe = deviceId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-    return File('${dir.path}${Platform.pathSeparator}windowing-snapshot-$safe.json');
-  }
-
-  File _dirtyFlagFile(String deviceId) {
-    final dir = _appDataDir();
-    final safe = deviceId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-    return File('${dir.path}${Platform.pathSeparator}windowing-dirty-$safe.flag');
-  }
-
-  Directory _appDataDir() => AppDataPaths.directory();
+  final _uncleanChecked = <String>{};
 
   Future<void> _snapshotGlobals(String deviceId) async {
-    final file = _snapshotFile(deviceId);
+    final file = AppDataPaths.windowingSnapshot(deviceId);
     if (await file.exists()) return; // preserve first pre-AndroidDesktop snapshot
     final snapshot = <String, String?>{};
     for (final key in _managedGlobalSettings) {
@@ -104,6 +90,7 @@ class VirtualDisplayPolicy {
   Future<void> applyDeviceDefaults(String deviceId) async {
     if (_defaultsApplied.contains(deviceId)) return;
     _defaultsApplied.add(deviceId);
+    _uncleanChecked.add(deviceId);
     await _snapshotGlobals(deviceId);
     const commands = [
       'settings put global force_desktop_mode_on_external_displays 0',
@@ -112,24 +99,38 @@ class VirtualDisplayPolicy {
       'settings put global enable_non_resizable_multi_window 1',
       'wm set-multi-window-config --supportsNonResizable 1',
     ];
-    for (final command in commands) {
-      await _tryShell(deviceId, command);
+    // Batch into a single adb shell round-trip; fall back to per-command
+    // execution if any subcommand fails on this Android build.
+    try {
+      await adb.shellOrRoot(deviceId, commands.join(' && '));
+    } catch (_) {
+      for (final command in commands) {
+        await _tryShell(deviceId, command);
+      }
     }
     await _markDirty(deviceId);
   }
 
   /// If the previous host run died before restoring device globals (unclean
-  /// exit), restore them now. Called once at startup before anything is applied.
+  /// exit), restore them now. Called at most once per session per device before
+  /// applying defaults so live 60s polls never reset an active session.
   Future<void> restoreAfterUncleanShutdown(String deviceId) async {
-    final dirty = _dirtyFlagFile(deviceId);
+    if (_uncleanChecked.contains(deviceId) || _defaultsApplied.contains(deviceId)) return;
+    _uncleanChecked.add(deviceId);
+    final dirty = AppDataPaths.windowingDirty(deviceId);
     if (!await dirty.exists()) return;
     _log('windowing: previous session did not exit cleanly; restoring device defaults');
     await restoreDeviceDefaults(deviceId);
-    _defaultsApplied.remove(deviceId);
+  }
+
+  /// Clean-shutdown helper: restores device globals if this session dirtied them.
+  Future<void> restoreIfDirty(String deviceId) async {
+    if (!await AppDataPaths.windowingDirty(deviceId).exists()) return;
+    await restoreDeviceDefaults(deviceId);
   }
 
   Future<void> restoreDeviceDefaults(String deviceId) async {
-    final file = _snapshotFile(deviceId);
+    final file = AppDataPaths.windowingSnapshot(deviceId);
     Map<String, dynamic>? globals;
     if (await file.exists()) {
       try {
@@ -153,6 +154,7 @@ class VirtualDisplayPolicy {
         await _tryShell(deviceId, 'settings delete global $key');
       }
     }
+    await _tryShell(deviceId, 'wm set-multi-window-config --supportsNonResizable 0');
     try {
       if (await file.exists()) await file.delete();
     } catch (_) {}
@@ -162,13 +164,13 @@ class VirtualDisplayPolicy {
 
   Future<void> _markDirty(String deviceId) async {
     try {
-      await _dirtyFlagFile(deviceId).writeAsString('modified ${DateTime.now().toIso8601String()}');
+      await AppDataPaths.windowingDirty(deviceId).writeAsString('modified ${DateTime.now().toIso8601String()}');
     } catch (_) {}
   }
 
   Future<void> _clearDirty(String deviceId) async {
     try {
-      final file = _dirtyFlagFile(deviceId);
+      final file = AppDataPaths.windowingDirty(deviceId);
       if (await file.exists()) await file.delete();
     } catch (_) {}
   }
@@ -205,19 +207,32 @@ class VirtualDisplayPolicy {
     int density = 160,
     int Function()? densityNow,
   }) async {
-    final key = '$deviceId|$displayId|$density';
+    final effectiveDensity = densityNow?.call() ?? density;
+    final key = '$deviceId|$displayId|$effectiveDensity';
     if (_lastAppliedDisplaySetup[key] == true) return;
     _lastAppliedDisplaySetup[key] = true;
-    await _tryShell(deviceId, 'wm set-display-windowing-mode -d $displayId 1');
-    await _tryShell(deviceId, 'wm set-ignore-orientation-request -d $displayId true');
-    await _tryShell(deviceId, 'wm user-rotation -d $displayId free');
-    // Evaluated here (not on entry): a layer commit may have re-fit Auto
-    // density while the setup shells above were in flight.
-    final effectiveDensity = densityNow?.call() ?? density;
-    await _tryShell(deviceId, 'wm density $effectiveDensity -d $displayId');
+    final commands = [
+      'wm set-display-windowing-mode -d $displayId 1',
+      'wm set-ignore-orientation-request -d $displayId true',
+      'wm user-rotation -d $displayId free',
+      'wm density $effectiveDensity -d $displayId',
+    ];
+    // Single adb shell round-trip saves ~300-500ms per window launch; fall
+    // back to individual calls if any command is unsupported on this build.
+    try {
+      await adb.shellOrRoot(deviceId, commands.join(' && '));
+    } catch (_) {
+      for (final cmd in commands) {
+        await _tryShell(deviceId, cmd);
+      }
+    }
   }
 
   final _lastAppliedDisplaySetup = <String, bool>{};
+
+  void clearDisplayCache(String deviceId) {
+    _lastAppliedDisplaySetup.removeWhere((key, _) => key.startsWith('$deviceId|'));
+  }
 
   /// Kept for callers that need a fixed (non-flex) display resize.
   Future<void> resize(String deviceId, int displayId, int width, int height) async {

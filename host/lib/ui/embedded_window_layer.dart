@@ -40,6 +40,23 @@ const kWindowEdgeRight = _edgeRight;
 const kWindowEdgeTop = _edgeTop;
 const kWindowEdgeBottom = _edgeBottom;
 
+/// Pure logical->physical size for a texture-mode card: TextureWindowContent
+/// renders edge-to-edge inside Expanded below `_TitleBar` (no `_kFrameInset`
+/// strip), so its physical pixel dimensions are `bounds.width * dpr` by
+/// `(bounds.height - _kTitleHeight) * dpr`, even-clamped for encoder alignment.
+/// Matching these exact pixels keeps `flutter_window.cpp` on its 1:1 fast path
+/// with zero bilinear resampling blur. Pure — unit-tested.
+({int width, int height}) texturePhysicalSizeForBounds(WindowBounds bounds, double dpr) {
+  int even(int value) => value < 2 ? 2 : value & ~1;
+  final effectiveDpr = (dpr.isFinite && dpr > 0) ? dpr : 1.0;
+  final contentWidth = bounds.width.clamp(2.0, double.infinity);
+  final contentHeight = (bounds.height - _kTitleHeight).clamp(2.0, double.infinity);
+  return (
+    width: even((contentWidth * effectiveDpr).round()),
+    height: even((contentHeight * effectiveDpr).round()),
+  );
+}
+
 /// Pure logical->physical rect for an embedded card: child is inset by
 /// [_kFrameInset] left/right/bottom and [_kTitleHeight] at top, sizes are
 /// even-clamped (encoder alignment). Extracted for unit testing.
@@ -84,6 +101,98 @@ WindowBounds computeResizedBounds({
   return start.copyWith(x: x, y: y, width: w, height: h);
 }
 
+/// True 1:1 physical pixel size for portrait-locked texture windows:
+/// uses the card's actual physical height and a comfortable phone-native width
+/// (~412 dp at the host monitor's DPR), clamped to portrait (`width < height`)
+/// and card width. Paired with host-matched Auto DPI (`160 * dpr`), this gives
+/// exact 1 Android dp == 1 Windows logical px and 1:1 native pixels with zero
+/// downscaling blur. Pure — unit-tested.
+({int width, int height}) portrait1to1PhysicalSize({
+  required int cardWidthPx,
+  required int cardHeightPx,
+  required double dpr,
+  double targetWidthDp = 412.0,
+}) {
+  int even(int v) => v < 2 ? 2 : v & ~1;
+  final effectiveDpr = (dpr.isFinite && dpr > 0) ? dpr : 1.0;
+  final h = even(cardHeightPx);
+  final desiredW = even((targetWidthDp * effectiveDpr).round());
+  // Keep width strictly <= cardWidthPx and < h (portrait) when h allows.
+  var maxW = even(cardWidthPx);
+  if (h > 4 && maxW >= h) {
+    maxW = even(h - 2);
+  }
+  final w = desiredW.clamp(2, maxW < 2 ? 2 : maxW);
+  return (width: even(w), height: h);
+}
+
+/// Texture-mode portrait supersampling: portrait-locked apps are fitted
+/// into a 9:20 rect by the layer's portrait fit, which caps the virtual
+/// display at the CARD's portrait-fit pixel size (e.g. 526px wide on a
+/// maximized card). WebView-class apps rasterize text for the VD's low
+/// launch density (240dpi => 351dp viewport) and look soft. Rendering the
+/// VD at the PHONE density with the SAME dp size (526@240 -> ~1052@480,
+/// capped at the physical phone panel) and downscaling into the texture
+/// box supersamples text sharply without changing layout. Pure: tested.
+({int width, int height, int density}) portraitTextureVdSize({
+  required int displayWidth,
+  required int displayHeight,
+  required int phoneDensity,
+  required int currentDensity,
+  double minLogicalWidthDp = 0,
+}) {
+  int even(int v) => v < 2 ? 2 : v & ~1;
+  final targetDensity = phoneDensity.clamp(120, 640);
+  var scale = currentDensity > 0 ? targetDensity / currentDensity : 1.0;
+  if (minLogicalWidthDp > 0 && displayWidth > 0) {
+    final minWidthPx = minLogicalWidthDp * targetDensity / 160.0;
+    final minScale = minWidthPx / displayWidth;
+    if (minScale > scale) scale = minScale;
+  }
+  var w = even((displayWidth * scale).round());
+  var h = even((displayHeight * scale).round());
+  const maxW = 1344;
+  const maxH = 2992;
+  if (w > maxW || h > maxH) {
+    final byW = maxW / w;
+    final byH = maxH / h;
+    final f = byW < byH ? byW : byH;
+    w = even((w * f).round());
+    h = even((h * f).round());
+  }
+  if (w < displayWidth || h < displayHeight) {
+    return (width: displayWidth, height: displayHeight, density: currentDensity);
+  }
+  return (width: w, height: h, density: targetDensity);
+}
+
+/// Re-fits persisted or previously maximized [bounds] into the current
+/// logical [canvas] so a window saved on a larger 100% monitor never opens
+/// clipped off-screen on a smaller HiDPI laptop canvas. Pure — unit-tested.
+WindowBounds fitBoundsToCanvas(WindowBounds bounds, Size canvas) {
+  if (canvas == Size.zero || canvas.width <= 0 || canvas.height <= 0) return bounds;
+  if (bounds.maximized) {
+    return bounds.copyWith(
+      x: 0,
+      y: 0,
+      width: canvas.width,
+      height: math.max(300.0, canvas.height - 80),
+    );
+  }
+  const minW = 480.0;
+  const minH = 300.0;
+  final w = bounds.width.clamp(minW, math.max(minW, canvas.width)).toDouble();
+  final h = bounds.height.clamp(minH, math.max(minH, canvas.height - 80)).toDouble();
+  final maxX = math.max(0.0, canvas.width - w);
+  final maxY = math.max(0.0, canvas.height - h);
+  return bounds.copyWith(
+    x: bounds.x.clamp(0.0, maxX).toDouble(),
+    y: bounds.y.clamp(0.0, maxY).toDouble(),
+    width: w,
+    height: h,
+  );
+}
+
 enum WindowSnapKind { none, maximize, leftHalf, rightHalf }
 
 /// Snap target for a title-bar drag ending at [bounds] on [canvas]:
@@ -120,7 +229,7 @@ class EmbeddedWindowLayer extends StatefulWidget {
   State<EmbeddedWindowLayer> createState() => _EmbeddedWindowLayerState();
 }
 
-class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
+class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> with WidgetsBindingObserver {
   final _bounds = <String, WindowBounds>{};
   final _packageBounds = <String, WindowBounds>{};
   final _hwnds = <String, int>{};
@@ -134,6 +243,8 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   final _textureCommitted = <String>{};
   final _portraitCommitted = <String>{};
   Size _canvasSize = Size.zero;
+  double? _lastDpr;
+  Timer? _dpiChangeTimer;
   Timer? _retryTimer;
   bool _loaded = false;
   bool _postFrameSyncScheduled = false;
@@ -150,6 +261,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadBounds();
     final host = Win32WindowService.findHostWindow();
     if (host != null) {
@@ -160,6 +272,78 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
     _retryTimer = Timer.periodic(const Duration(milliseconds: 750), (_) => _tryEmbedPending());
     // Focus requests from the mouse hook are drained by a one-shot timer the
     // hook itself schedules (Win32WindowService.drainPendingFocus).
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _checkDprChanged();
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkDprChanged();
+    });
+  }
+
+  void _checkDprChanged() {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    if (!dpr.isFinite || dpr <= 0) return;
+    controller.updateHostDpr(dpr);
+    final prev = _lastDpr;
+    _lastDpr = dpr;
+    if (prev != null && (dpr - prev).abs() > 0.01) {
+      _dpiChangeTimer?.cancel();
+      _dpiChangeTimer = Timer(const Duration(milliseconds: 250), () {
+        if (!mounted) return;
+        _recommitAllWindowsForDpiChange();
+      });
+    }
+  }
+
+  /// Re-commits physical VD dimensions and auto-aware Android DPI for every
+  /// open window when the Flutter host moves to a monitor with a different
+  /// Windows display scale or the user changes Windows DPI scaling live.
+  void _recommitAllWindowsForDpiChange() {
+    final windows = controller.openWindows;
+    if (windows.isEmpty) return;
+    var anyBoundsAdjusted = false;
+    for (final window in windows) {
+      var b = _bounds[window.id];
+      if (b == null) continue;
+      if (_canvasSize != Size.zero) {
+        if (b.maximized) {
+          b = b.copyWith(
+            x: 0,
+            y: 0,
+            width: _canvasSize.width,
+            height: math.max(300.0, _canvasSize.height - 80),
+          );
+          _bounds[window.id] = b;
+          anyBoundsAdjusted = true;
+        } else {
+          final maxX = math.max(0.0, _canvasSize.width - 120);
+          final maxY = math.max(0.0, _canvasSize.height - 70);
+          final clampedW = b.width.clamp(480.0, math.max(480.0, _canvasSize.width)).toDouble();
+          final clampedH = b.height.clamp(300.0, math.max(300.0, _canvasSize.height)).toDouble();
+          final clampedX = b.x.clamp(0.0, maxX).toDouble();
+          final clampedY = b.y.clamp(0.0, maxY).toDouble();
+          if (clampedW != b.width || clampedH != b.height || clampedX != b.x || clampedY != b.y) {
+            b = b.copyWith(x: clampedX, y: clampedY, width: clampedW, height: clampedH);
+            _bounds[window.id] = b;
+            anyBoundsAdjusted = true;
+          }
+        }
+      }
+      _lastPhysical.remove(window.id);
+      _moveNative(window, b, interactive: false, forceDensity: true);
+    }
+    if (anyBoundsAdjusted && mounted) {
+      setState(() {});
+    }
   }
 
   void _handleOverlayVisible() {
@@ -178,6 +362,8 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _dpiChangeTimer?.cancel();
     _retryTimer?.cancel();
     widget.overlayVisible?.removeListener(_handleOverlayVisible);
     Win32WindowService.disposeKeyboardFocusBridge();
@@ -378,11 +564,30 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
       changed = true;
     }
     // Focus raised from outside the layer (dock chip click) must also raise
-    // the native child in z-order, not just move keyboard focus.
+    // the native child in z-order (and un-hide if minimized), not just move
+    // keyboard focus.
     final focusedId = controller.focusedWindowId;
     if (focusedId != null && focusedId != _lastFocusedId && _zOrder.contains(focusedId)) {
       _zOrder.remove(focusedId);
       _zOrder.add(focusedId);
+      if (_hidden[focusedId] == true) {
+        _hidden[focusedId] = false;
+        final hwnd = _hwnds[focusedId];
+        if (hwnd != null) {
+          Win32WindowService.setChildVisible(hwnd, !_overlaysOpen);
+          Win32WindowService.bringChildToFront(hwnd);
+          final bounds = _bounds[focusedId];
+          final host = Win32WindowService.findHostWindow();
+          if (bounds != null && host != null && mounted) {
+            final physical = _toPhysical(
+              windows.firstWhere((w) => w.id == focusedId),
+              bounds,
+              context,
+            );
+            _updateFocusTarget(focusedId, hwnd, physical, host);
+          }
+        }
+      }
       changed = true;
     }
     _lastFocusedId = focusedId;
@@ -390,13 +595,19 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   }
 
   WindowBounds _defaultBounds(RunningWindow window, {Size? canvas}) {
+    final effectiveCanvas = (canvas != null && canvas != Size.zero) ? canvas : _canvasSize;
     final package = window.package;
     final existing = package == null ? null : _packageBounds[package];
-    if (existing != null) return existing;
-    final width = math.min(760.0, (canvas?.width ?? 1280.0) * 0.55);
-    final height = math.min(500.0, (canvas?.height ?? 800.0) * 0.58);
+    if (existing != null) {
+      return fitBoundsToCanvas(existing, effectiveCanvas);
+    }
+    final width = math.min(760.0, (effectiveCanvas != Size.zero ? effectiveCanvas.width : 1280.0) * 0.55);
+    final height = math.min(500.0, (effectiveCanvas != Size.zero ? effectiveCanvas.height : 800.0) * 0.58);
     final index = _bounds.length;
-    return WindowBounds(x: 90 + index * 36, y: 88 + index * 32, width: width, height: height, maximized: false);
+    return fitBoundsToCanvas(
+      WindowBounds(x: 90 + index * 36, y: 88 + index * 32, width: width, height: height, maximized: false),
+      effectiveCanvas,
+    );
   }
 
   void _setBounds(RunningWindow window, WindowBounds bounds) {
@@ -487,36 +698,63 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
   }
 
   _PhysicalRect _toPhysical(RunningWindow window, WindowBounds bounds, BuildContext context) {
-    // After SetParent the scrcpy HWND is a child of the Flutter host, so
-    // SetWindowPos uses client-relative coordinates (the same space as this
-    // layer). The frame strip (see _kFrameInset) stays Flutter-owned.
-    final r = physicalRectForBounds(bounds, MediaQuery.devicePixelRatioOf(context));
-    if (window.portraitLocked) {
-      // Portrait-only apps: fit a portrait rect (9:20) centered in the
-      // card content area. The VD follows this rect (flex/resize), so
-      // the app lays out in portrait instead of being forced wide.
-      var w = (r.height * 0.45).round() & ~1;
-      if (w < 2) w = 2;
-      if (w > r.width) w = r.width & ~1;
-      return _PhysicalRect(x: r.x + ((r.width - w) >> 1), y: r.y, width: w, height: r.height);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final fillWindow = window.package != null && AppPrefsService.instance.fillWindow(window.package!);
+    final enforcePortrait = window.portraitLocked && !fillWindow;
+    if (window.streamClient != null) {
+      // Texture mode: TextureWindowContent fills the entire Expanded slot
+      // below `_TitleBar` (no `_kFrameInset`), so match its exact physical
+      // pixel dimensions for 1:1 native rendering with zero resampling blur.
+      final sz = texturePhysicalSizeForBounds(bounds, dpr);
+      if (enforcePortrait) {
+        final p = portrait1to1PhysicalSize(
+          cardWidthPx: sz.width,
+          cardHeightPx: sz.height,
+          dpr: dpr,
+        );
+        return _PhysicalRect(x: (sz.width - p.width) >> 1, y: 0, width: p.width, height: p.height);
+      }
+      return _PhysicalRect(x: 0, y: 0, width: sz.width, height: sz.height);
+    }
+    // Embedded mode: after SetParent the scrcpy HWND is a child of the Flutter
+    // host, so SetWindowPos uses client-relative coordinates inset by
+    // `_kFrameInset` so the Flutter resize strip stays reachable.
+    final r = physicalRectForBounds(bounds, dpr);
+    if (enforcePortrait) {
+      final p = portrait1to1PhysicalSize(
+        cardWidthPx: r.width,
+        cardHeightPx: r.height,
+        dpr: dpr,
+      );
+      return _PhysicalRect(x: r.x + ((r.width - p.width) >> 1), y: r.y, width: p.width, height: p.height);
     }
     return _PhysicalRect(x: r.x, y: r.y, width: r.width, height: r.height);
   }
 
-  void _moveNative(RunningWindow window, WindowBounds bounds, {bool interactive = true}) {
+  void _moveNative(RunningWindow window, WindowBounds bounds, {bool interactive = true, bool forceDensity = false}) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    controller.updateHostDpr(dpr);
     if (window.streamClient != null) {
       // Texture mode: virtual display follows the card on commit only
       // (one RESIZE_DISPLAY per drag, mirroring the embedded WM_SIZE rule).
       if (!interactive) {
         final physical = _toPhysical(window, bounds, context);
-        window.streamClient!.resizeDisplay(physical.width, physical.height);
+        final vdWidth = physical.width;
+        final vdHeight = physical.height;
+        final targetDensity = controller.targetDensityForWindow(window, widthPx: vdWidth, hostDpr: dpr);
+        window.streamClient!.resizeDisplay(vdWidth, vdHeight, density: targetDensity);
         // Density must land BEFORE the deferred app start: apps cache
         // display metrics at their first frame, and flipping density
         // afterwards leaves text/layout mismatched (clipped rows). The
         // backstop timer in the client covers a wedged adb call.
         unawaited(() async {
           try {
-            await controller.applyAutoDensity(window, physical.width);
+            await controller.applyAutoDensity(
+              window,
+              vdWidth,
+              hostDpr: dpr,
+              force: forceDensity,
+            );
           } catch (_) {}
           window.streamClient?.flushStartApp();
           unawaited(controller.probePortraitLockedAfterStart(window));
@@ -525,9 +763,14 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
       return;
     }
     if (!interactive) {
-      // Resize commit point (embedded): Auto density re-fits logical
-      // width to the new card size via live `wm density`.
-      controller.applyAutoDensity(window, _toPhysical(window, bounds, context).width);
+      // Resize commit point (embedded): Auto density re-fits to host monitor
+      // DPI via live `wm density`.
+      controller.applyAutoDensity(
+        window,
+        _toPhysical(window, bounds, context).width,
+        hostDpr: dpr,
+        force: forceDensity,
+      );
     }
     final hwnd = _hwnds[window.id];
     if (hwnd == null) return;
@@ -638,6 +881,7 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
           final bounds = _bounds[window.id] ?? _defaultBounds(window, canvas: canvas);
           holes.add(Rect.fromLTWH(bounds.x, bounds.y, bounds.width, bounds.height));
         }
+        final minimized = ordered.where((w) => _hidden[w.id] == true).toList();
         return Stack(
           fit: StackFit.expand,
           children: [
@@ -698,6 +942,8 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
                   final pkg = window.package;
                   if (pkg != null) controller.launchApp(AppEntry(package: pkg), multiInstance: true);
                 },
+                onPaste: () => controller.pasteToFocusedWindow(),
+                onCopy: () => controller.copyFromFocusedWindow(),
                 onClose: () {
                   // Default: close returns the app to the phone. Shift+click
                   // (or a per-app preference) quits it outright.
@@ -711,6 +957,23 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> {
                 },
                 onSendToPhone: () => controller.sendToPhone(window),
                 onPhoneBadge: controller.isAppOnPhone(window.package),
+              ),
+            if (minimized.isNotEmpty)
+              Positioned(
+                left: 12,
+                right: 12,
+                bottom: 12,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final window in minimized)
+                      _HiddenWindowButton(
+                        label: friendlyLabel(window.package ?? 'Android app'),
+                        onRestore: () => _setHidden(window, false),
+                      ),
+                  ],
+                ),
               ),
           ],
         );
@@ -760,6 +1023,8 @@ class _EmbeddedWindowCard extends StatefulWidget {
     required this.onRestore,
     required this.onToggleMaximize,
     required this.onLaunchAnotherInstance,
+    this.onPaste,
+    this.onCopy,
     required this.onClose,
     required this.onSendToPhone,
     required this.onPhoneBadge,
@@ -778,6 +1043,8 @@ class _EmbeddedWindowCard extends StatefulWidget {
   final VoidCallback onRestore;
   final VoidCallback onToggleMaximize;
   final VoidCallback onLaunchAnotherInstance;
+  final VoidCallback? onPaste;
+  final VoidCallback? onCopy;
   final VoidCallback onClose;
   final VoidCallback onSendToPhone;
   final bool onPhoneBadge;
@@ -843,6 +1110,7 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
     final prefs = AppPrefsService.instance;
     final settings = DesktopSettingsService.instance;
     final quit = prefs.quitOnClose(package);
+    final fill = prefs.fillWindow(package);
     final audio = prefs.audioEnabled(package) ?? settings.audioEnabled;
     final imeLocal = (prefs.imePolicy(package) ?? settings.imePolicy) == 'local';
     final overlayBox = Overlay.of(context).context.findRenderObject() as RenderBox;
@@ -850,6 +1118,8 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
       context: context,
       position: RelativeRect.fromRect(globalPosition & const Size(48, 48), Offset.zero & overlayBox.size),
       items: [
+        CheckedPopupMenuItem<String>(
+            value: 'fill_window', checked: fill, child: const Text('Fill window (ignore portrait lock)')),
         CheckedPopupMenuItem<String>(value: 'quit', checked: quit, child: const Text('Quit app when window closes')),
         CheckedPopupMenuItem<String>(
             value: 'audio', checked: audio, child: const Text('Audio for this app (next launch)')),
@@ -865,6 +1135,12 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
     );
     if (!mounted || result == null) return;
     switch (result) {
+      case 'fill_window':
+        await prefs.setFillWindow(package, !fill);
+        // Apply immediately to this open window without restarting the app.
+        widget.window.portraitLocked = fill ? widget.window.portraitLocked : false;
+        _commitBounds(_bounds);
+        break;
       case 'quit':
         await prefs.setQuitOnClose(package, !quit);
         break;
@@ -976,11 +1252,7 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
   @override
   Widget build(BuildContext context) {
     if (widget.hidden) {
-      return Positioned(
-        left: 12,
-        bottom: 12,
-        child: _HiddenWindowButton(label: friendlyLabel(widget.window.package ?? 'Android app'), onRestore: widget.onRestore),
-      );
+      return const SizedBox.shrink();
     }
 
     final maxX = math.max(0.0, widget.canvas.width - 120);
@@ -1025,7 +1297,13 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
             ),
             Expanded(
               child: widget.window.textureId != null && widget.window.streamClient != null
-                  ? TextureWindowContent(client: widget.window.streamClient!, textureId: widget.window.textureId!)
+                  ? TextureWindowContent(
+                      client: widget.window.streamClient!,
+                      textureId: widget.window.textureId!,
+                      onPaste: widget.onPaste,
+                      onCopy: widget.onCopy,
+                      onCloseWindow: widget.onClose,
+                    )
                   : IgnorePointer(
                 ignoring: widget.embedded,
                 child: Container(
@@ -1143,6 +1421,21 @@ class _TitleBar extends StatelessWidget {
                   padding: EdgeInsets.only(right: 6),
                   child: Icon(Icons.smartphone_rounded, size: 15, color: Colors.white54),
                 ),
+              ),
+            if (window.streamClient?.audioEnabled == true)
+              StatefulBuilder(
+                builder: (context, setBtnState) {
+                  final sc = window.streamClient!;
+                  final muted = sc.audioMuted;
+                  return _TitleButton(
+                    icon: muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                    tooltip: muted ? 'Unmute window audio' : 'Mute window audio',
+                    onPressed: () {
+                      sc.setAudioMuted(!muted);
+                      setBtnState(() {});
+                    },
+                  );
+                },
               ),
             if (onSendToPhone != null)
               _TitleButton(icon: Icons.phone_iphone_rounded, tooltip: 'Move to phone (closes this window)', onPressed: onSendToPhone!),

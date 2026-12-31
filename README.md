@@ -1,4 +1,4 @@
-﻿# Android Desktop (open rebuild)
+# Android Desktop (open rebuild)
 
 A clean-room rebuild of a Windows desktop shell for Android phones: run Android
 apps in desktop windows on Windows, with wireless/USB ADB and a companion
@@ -18,7 +18,7 @@ with or endorsed by that project.
 
 | Path | Purpose |
 |------|---------|
-| `scrcpy/` | Fork of Genymobile scrcpy v5.0.1 (Apache-2.0), **vendored and not tracked** — see `docs/VENDORED-SCRCPY.md`. |
+| `scrcpy/` | Fork of Genymobile scrcpy v5.2 (Apache-2.0), **vendored and not tracked** - see `docs/VENDORED-SCRCPY.md`. |
 | `patches/scrcpy-fork/` | The fork as a 10-patch series against upstream `d838d9d`. This is what is versioned. |
 | `host/` | Flutter Windows desktop app (this repo's main UI). |
 | `companion/` | Android companion APK (Kotlin, no root required). |
@@ -47,12 +47,19 @@ with or endorsed by that project.
 - Companion APK: foreground WebSocket client (`adb reverse` tunnel),
   notification listener forwarding, media/volume bridge, app-icon catalogue.
   See `docs/PROTOCOL.md`.
+- **Android desktop mode (experimental)**: one dock button opens Android
+  16 QPR3+/17's native desktop (taskbar, freeform windows) on a dedicated
+  virtual display via the fork's scrcpy 5.2 `--vd-desktop-mode`. The phone's
+  own display stays untouched. See `docs/DESKTOP-MODE.md`.
+- Engine: scrcpy 5.2 with the fork patches (see `docs/VENDORED-SCRCPY.md`);
+  Flutter 3.50 / Material 3, companion on Android SDK 37 / AGP 9.5.
 
 ## Status
 
-See `docs/ROADMAP.md`. v1.1 implements the spine end-to-end: discovery,
-docking, virtual-display windows, flex resize, device hotplug, and the
-companion bridge.
+See `docs/ROADMAP.md`. v1.2 tracks engine rebase onto scrcpy 5.2, Android SDK 37
+in the companion (AGP 9), and the experimental desktop-mode window. v1.1
+implemented the spine end-to-end: discovery, docking, virtual-display windows,
+flex resize, device hotplug, and the companion bridge.
 
 Not shipped: signed release artifacts (the signing config exists but needs a
 keystore), taskbar integration, multi-device, game controls, send-to-phone,
@@ -68,7 +75,8 @@ Android SDK (compile SDK 36), Gradle 8.9+ via the wrapper in `companion/`.
 1. Engine (prebuilt in `dist/scrcpy-win64`) or rebuild: see `docs/VENDORED-SCRCPY.md`.
 2. Host: `cd host && flutter pub get && flutter run -d windows`
 3. Companion: `cd companion && .\gradlew.bat assembleDebug`
-4. Package: `powershell scripts/package.ps1` produces `dist/AndroidDex/`
+4. Package: `powershell scripts/package.ps1` produces `dist/AndroidDex/`;
+   MSIX (unsigned) via `powershell scripts/package_msix.ps1` (winget manifests in `packaging/winget/`)
 
 Tests: `cd host && flutter test`. CI runs analyze, tests and the companion
 Android lint on every push (`.github/workflows/ci.yml`).
@@ -78,3 +86,4 @@ Android lint on every push (`.github/workflows/ci.yml`).
 Our code is Apache-2.0 (compatible with scrcpy). See `NOTICE` for third-party
 copyright and license attribution. scrcpy remains under its own license
 (`scrcpy/LICENSE`).
+

@@ -1,14 +1,14 @@
-From 006489bbce491f7b6728864903671b68200eb5a8 Mon Sep 17 00:00:00 2001
+From 986db1dd944da86c703ae230f21e372b18613fc2 Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 22:45:18 -0500
-Subject: [PATCH 09/10] androiddex: document upstream PR #7055 and PR #7151
+Subject: [PATCH 08/11] androiddex: document upstream PR #7055 and PR #7151
 
 ---
  ANDROIDDEX-FORK.md | 21 ++++++++++++++++-----
  1 file changed, 16 insertions(+), 5 deletions(-)
 
 diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
-index ba04d5c..63835bf 100644
+index ba04d5cd..63835bfe 100644
 --- a/ANDROIDDEX-FORK.md
 +++ b/ANDROIDDEX-FORK.md
 @@ -42,6 +42,16 @@ when the upstream protocol is not enough.

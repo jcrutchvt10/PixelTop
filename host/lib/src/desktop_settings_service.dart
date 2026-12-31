@@ -26,12 +26,24 @@ String generateAuthToken([math.Random? random]) {
   return List.generate(16, (_) => r.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
 }
 
-/// Density for Auto mode: keeps the VD at ~1280 logical px wide regardless
-/// of its pixel width, so small windows shrink the UI (more fits) and large
-/// windows grow it (same content, bigger). Pure — unit-tested.
+/// Density for Auto mode (legacy width-only fallback): keeps the VD at ~1280
+/// logical px wide when host DPR is unavailable. Pure — unit-tested.
 int autoFitDensity(int vdWidthPx) {
   if (vdWidthPx <= 0) return 160;
   return (vdWidthPx * 160 / 1280).round().clamp(120, 480);
+}
+
+/// Host-DPR-aware Android density: maps Windows `devicePixelRatio` 1:1 onto
+/// Android's 160 dpi baseline (`100% -> 160`, `125% -> 200`, `150% -> 240`,
+/// `200% -> 320`, `250% -> 400`), scaled by optional [scaleFactor].
+/// Keeps 1 Android dp == 1 Windows logical px so resizing reflows apps cleanly
+/// instead of zooming them. Pure — unit-tested.
+int autoDpiForHostDpr(double hostDpr, {double scaleFactor = 1.0}) {
+  final effectiveDpr = (hostDpr.isFinite && hostDpr > 0) ? hostDpr : 1.0;
+  final effectiveScale = (scaleFactor.isFinite && scaleFactor > 0)
+      ? scaleFactor.clamp(0.5, 2.0)
+      : 1.0;
+  return (160.0 * effectiveDpr * effectiveScale).round().clamp(120, 480);
 }
 
 class DesktopSettingsService extends ChangeNotifier {
@@ -47,21 +59,38 @@ class DesktopSettingsService extends ChangeNotifier {
 
   WallpaperPreset wallpaperPreset = WallpaperPreset.teal;
   String? customImagePath;
-  int displayDensity = densityMatchPhone;
+  int displayDensity = densityAuto;
+  /// Fine-tune multiplier applied on top of host Windows DPR in Auto density
+  /// mode (0.75..1.5, default 1.0 = exact 1:1 with Windows logical pixels).
+  double androidScaleFactor = 1.0;
+  /// Fine-tune multiplier for the Flutter desktop shell UI on top of Windows
+  /// DPI scaling (0.85..1.25, default 1.0).
+  double uiScale = 1.0;
   int displayWidth = 1024;
   int displayHeight = 640;
   String scrcpyBitrate = 'auto';
   String scrcpyRenderFit = 'stretched';
-  String videoCodec = 'h264';
+  String videoCodec = 'auto';
+  List<String> pinnedPackages = [];
   bool audioEnabled = false;
   bool applyWindowingPolicy = true;
   bool restorePreviousSession = false;
   String companionAuthToken = '';
   String imePolicy = 'hide';
-  /// App-window rendering: 'embedded' (native scrcpy SDL windows reparented
-  /// into the shell, default) or 'texture' (Phase-3 in-process stream
-  /// decode into Flutter textures, experimental).
-  String renderMode = 'embedded';
+  /// UHID keyboard/mouse (experimental): real HID device for Android input.
+  /// Better for CJK composition, hardware-style right click and modifiers,
+  /// at the cost of typing going to whatever Android window has focus while
+  /// a desktop/app window does (UHID is not display-scoped).
+  bool uhidInput = false;
+  /// Route app launches into the full-desktop session when one exists (or
+  /// launch it on first app start). Default: OFF - apps open as one window
+  /// per app, like the original app drawer behavior; enable for the
+  /// DeX-style single-desktop experience.
+  bool launchInDesktop = false;
+  /// App-window rendering: 'texture' (in-process stream decode into Flutter
+  /// textures, default) or 'embedded' (legacy native scrcpy SDL windows
+  /// reparented into the shell, diagnostic fallback).
+  String renderMode = 'texture';
   /// Mirror the phone view-only by default: injecting input on display 0
   /// competes with whoever is physically using the phone.
   bool mirrorViewOnly = true;
@@ -73,8 +102,31 @@ class DesktopSettingsService extends ChangeNotifier {
   /// FAILED privileged `wm`/`settings`/`input`/`am` command when `su` exists.
   bool useRootFallback = false;
   static const _imePolicies = {'hide', 'local', 'fallback'};
-  static const _videoCodecs = {'h264', 'h265', 'av1'};
+  static const _videoCodecs = {'auto', 'h264', 'h265', 'av1'};
   static const _bitrates = {'auto', '8M', '16M', '24M', '32M'};
+
+  /// Resolves the video codec for a launch. In 'auto' mode, selects H.265 on
+  /// Pixel 8/9/10 (Tensor G3+/G4 hardware HEVC) and H.264 elsewhere.
+  String resolvedCodec({String? deviceModel}) {
+    if (videoCodec != 'auto') return videoCodec;
+    final m = (deviceModel ?? '').toLowerCase();
+    if (m.contains('pixel 9') || m.contains('pixel 8') || m.contains('pixel 10') || m.contains('komodo')) {
+      return 'h265';
+    }
+    return 'h264';
+  }
+
+  bool isPinned(String package) => pinnedPackages.contains(package);
+
+  Future<void> togglePinned(String package) async {
+    final next = List<String>.from(pinnedPackages);
+    if (next.contains(package)) {
+      next.remove(package);
+    } else {
+      next.add(package);
+    }
+    await update(pinnedPackages: next);
+  }
   double iconScale = 1.0;
   double glassOpacity = 0.85;
 
@@ -98,13 +150,19 @@ class DesktopSettingsService extends ChangeNotifier {
   bool _initialized = false;
   bool get isInitialized => _initialized;
 
-  /// Resolves the virtual-display density to pass to scrcpy/wm. When
-  /// [displayDensity] is [densityMatchPhone] (`0`), uses the connected phone's
-  /// primary display density (falling back to 320 dpi if unknown) so apps
-  /// sized against Display 0 metrics (e.g. React Native) do not clip text.
-  int resolvedDensity({int? deviceDensity, int? vdWidthPx}) {
+  /// Resolves the virtual-display density to pass to scrcpy/wm.
+  /// - [densityAuto] (`-1`, default): matches the host Windows monitor's
+  ///   `devicePixelRatio` (`160 * hostDpr * androidScaleFactor`), falling back
+  ///   to [autoFitDensity] only when [hostDpr] is unavailable.
+  /// - [densityMatchPhone] (`0`): mirrors the connected phone's primary
+  ///   display density (fallback 320 dpi).
+  /// - Positive integer: fixed manual DPI clamped to 120..640.
+  int resolvedDensity({int? deviceDensity, int? vdWidthPx, double? hostDpr}) {
     if (displayDensity == densityAuto) {
-      return vdWidthPx != null ? autoFitDensity(vdWidthPx) : 320;
+      if (hostDpr != null && hostDpr.isFinite && hostDpr > 0) {
+        return autoDpiForHostDpr(hostDpr, scaleFactor: androidScaleFactor);
+      }
+      return vdWidthPx != null ? autoFitDensity(vdWidthPx) : 240;
     }
     if (displayDensity == densityMatchPhone) {
       return (deviceDensity ?? 320).clamp(120, 640);
@@ -129,14 +187,19 @@ class DesktopSettingsService extends ChangeNotifier {
           );
         }
         customImagePath = json['customImagePath']?.toString();
-        displayDensity = (json['displayDensity'] as num?)?.toInt() ?? densityMatchPhone;
+        displayDensity = (json['displayDensity'] as num?)?.toInt() ?? densityAuto;
+        androidScaleFactor = ((json['androidScaleFactor'] as num?)?.toDouble() ?? 1.0).clamp(0.75, 1.5);
+        uiScale = ((json['uiScale'] as num?)?.toDouble() ?? 1.0).clamp(0.85, 1.25);
         displayWidth = (json['displayWidth'] as num?)?.toInt() ?? 1024;
         displayHeight = (json['displayHeight'] as num?)?.toInt() ?? 640;
         final storedBitrate = json['scrcpyBitrate']?.toString();
         scrcpyBitrate = storedBitrate != null && _bitrates.contains(storedBitrate) ? storedBitrate : 'auto';
         scrcpyRenderFit = json['scrcpyRenderFit']?.toString() ?? 'stretched';
         final storedCodec = json['videoCodec']?.toString();
-        videoCodec = storedCodec != null && _videoCodecs.contains(storedCodec) ? storedCodec : 'h264';
+        videoCodec = storedCodec != null && _videoCodecs.contains(storedCodec) ? storedCodec : 'auto';
+        if (json['pinnedPackages'] is List) {
+          pinnedPackages = (json['pinnedPackages'] as List).map((e) => e.toString()).where((e) => e.isNotEmpty).toList();
+        }
         audioEnabled = json['audioEnabled'] is bool ? json['audioEnabled'] as bool : false;
         applyWindowingPolicy = json['applyWindowingPolicy'] is bool ? json['applyWindowingPolicy'] as bool : true;
         restorePreviousSession = json['restorePreviousSession'] == true;
@@ -150,6 +213,8 @@ class DesktopSettingsService extends ChangeNotifier {
         } else {
           imePolicy = storedIme;
         }
+        uhidInput = json['uhidInput'] is bool ? json['uhidInput'] as bool : false;
+        launchInDesktop = json['launchInDesktop'] is bool ? json['launchInDesktop'] as bool : false;
         // v1 default was 'local', which renders the Android soft keyboard on
         // the virtual display (inside the desktop app window). Migrate it to
         // the desktop-friendly 'hide'; typing still works because the host
@@ -160,11 +225,11 @@ class DesktopSettingsService extends ChangeNotifier {
         if (settingsVersion < 2 && imePolicy == 'local') {
           imePolicy = 'hide';
         }
-        // Pre-v5 defaulted displayDensity to 160 dpi, which breaks React Native
-        // apps (e.g. JanitorAI) whose text/layout scale expects the phone's
-        // primary display density and looks tiny on HiDPI monitors.
-        if (settingsVersion < 5 && displayDensity == 160) {
-          displayDensity = densityMatchPhone;
+        // Pre-v7 defaulted displayDensity to 160 or Match Phone (480 dpi on
+        // Pixel 9 Pro XL), which either looked tiny on HiDPI monitors or
+        // oversized on standard desktop windows. Migrate to host-DPR Auto.
+        if (settingsVersion < 7 && (displayDensity == 160 || displayDensity == densityMatchPhone)) {
+          displayDensity = densityAuto;
         }
         iconScale = (json['iconScale'] as num?)?.toDouble() ?? 1.0;
         glassOpacity = (json['glassOpacity'] as num?)?.toDouble() ?? 0.85;
@@ -174,7 +239,12 @@ class DesktopSettingsService extends ChangeNotifier {
         hostWinH = (json['hostWinH'] as num?)?.toInt() ?? 0;
         hostWinMonitor = json['hostWinMonitor']?.toString() ?? '';
         focusHintDismissed = json['focusHintDismissed'] == true;
-        renderMode = json['renderMode']?.toString() == 'texture' ? 'texture' : 'embedded';
+        // v6: texture becomes the default renderer; pre-v6 settings that
+        // stored the old default 'embedded' are migrated to 'texture'.
+        final storedRender = json['renderMode']?.toString();
+        renderMode = (settingsVersion < 6)
+            ? 'texture'
+            : (storedRender == 'embedded' ? 'embedded' : 'texture');
         scrollSpeed = ((json['scrollSpeed'] as num?)?.toDouble() ?? 0.75).clamp(0.1, 2.0);
       }
     } catch (_) {}
@@ -194,6 +264,8 @@ class DesktopSettingsService extends ChangeNotifier {
     WallpaperPreset? preset,
     String? customPath,
     int? density,
+    double? androidScaleFactor,
+    double? uiScale,
     int? width,
     int? height,
     String? bitrate,
@@ -204,6 +276,8 @@ class DesktopSettingsService extends ChangeNotifier {
     bool? restoreSession,
     String? authToken,
     String? ime,
+    bool? uhid,
+    bool? launchDesktop,
     double? scale,
     double? opacity,
     bool? mirror,
@@ -217,10 +291,13 @@ class DesktopSettingsService extends ChangeNotifier {
     bool? focusHintDismissed,
     String? renderMode,
     double? scrollSpeed,
+    List<String>? pinnedPackages,
   }) async {
     if (preset != null) wallpaperPreset = preset;
     if (customPath != null) customImagePath = customPath;
     if (density != null) displayDensity = density;
+    if (androidScaleFactor != null) this.androidScaleFactor = androidScaleFactor.clamp(0.75, 1.5);
+    if (uiScale != null) this.uiScale = uiScale.clamp(0.85, 1.25);
     if (width != null) displayWidth = width.clamp(640, 3840);
     if (height != null) displayHeight = height.clamp(480, 2160);
     if (bitrate != null && (_bitrates.contains(bitrate) || bitrate.trim().isNotEmpty)) scrcpyBitrate = bitrate;
@@ -231,6 +308,8 @@ class DesktopSettingsService extends ChangeNotifier {
     if (restoreSession != null) restorePreviousSession = restoreSession;
     if (authToken != null) companionAuthToken = authToken.trim();
     if (ime != null) imePolicy = ime;
+    if (uhid != null) uhidInput = uhid;
+    if (launchDesktop != null) launchInDesktop = launchDesktop;
     if (scale != null) iconScale = scale;
     if (opacity != null) glassOpacity = opacity;
     if (mirror != null) mirrorViewOnly = mirror;
@@ -244,15 +323,18 @@ class DesktopSettingsService extends ChangeNotifier {
     if (focusHintDismissed != null) this.focusHintDismissed = focusHintDismissed;
     if (renderMode != null && (renderMode == 'embedded' || renderMode == 'texture')) this.renderMode = renderMode;
     if (scrollSpeed != null) this.scrollSpeed = scrollSpeed.clamp(0.1, 2.0);
+    if (pinnedPackages != null) this.pinnedPackages = List<String>.from(pinnedPackages);
 
     notifyListeners();
     try {
       final f = _file();
       final map = {
-        'settingsVersion': 5,
+        'settingsVersion': 7,
         'wallpaperPreset': wallpaperPreset.name,
         'customImagePath': customImagePath,
         'displayDensity': displayDensity,
+        'androidScaleFactor': this.androidScaleFactor,
+        'uiScale': this.uiScale,
         'displayWidth': displayWidth,
         'displayHeight': displayHeight,
         'scrcpyBitrate': scrcpyBitrate,
@@ -263,6 +345,8 @@ class DesktopSettingsService extends ChangeNotifier {
         'restorePreviousSession': restorePreviousSession,
         'companionAuthToken': companionAuthToken,
         'imePolicy': imePolicy,
+        'uhidInput': uhidInput,
+        'launchInDesktop': launchInDesktop,
         'iconScale': iconScale,
         'glassOpacity': glassOpacity,
         'mirrorViewOnly': mirrorViewOnly,
@@ -278,9 +362,11 @@ class DesktopSettingsService extends ChangeNotifier {
         'hostWinMonitor': this.hostWinMonitor,
         'focusHintDismissed': this.focusHintDismissed,
         'renderMode': this.renderMode,
-        'scrollSpeed': scrollSpeed,
+        'scrollSpeed': this.scrollSpeed,
+        'pinnedPackages': this.pinnedPackages,
       };
       await f.writeAsString(const JsonEncoder.withIndent('  ').convert(map));
     } catch (_) {}
   }
 }
+

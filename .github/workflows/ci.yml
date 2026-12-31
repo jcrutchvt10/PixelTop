@@ -31,7 +31,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: "3.50.2"
+          flutter-version: "3.50.4"
           cache: true
 
       - name: Toolchain versions
@@ -46,7 +46,18 @@ jobs:
         run: flutter analyze
 
       - name: Test
-        run: flutter test --reporter expanded
+        run: flutter test --reporter expanded --coverage
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-coverage
+          path: host/coverage/lcov.info
+          if-no-files-found: ignore
+
+      - name: Build Windows runner (debug)
+        run: flutter build windows --debug
 
   companion:
     name: companion (Android)
@@ -76,6 +87,9 @@ jobs:
       - name: Lint
         run: .\gradlew.bat :app:lintDebug --no-daemon --console=plain
 
+      - name: Build Debug APK
+        run: .\gradlew.bat :app:assembleDebug --no-daemon --console=plain
+
       - name: Upload reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -85,3 +99,15 @@ jobs:
             companion/app/build/reports/**
             companion/app/build/test-results/**
           if-no-files-found: ignore
+
+
+  engine-freshness:
+    name: engine freshness (informational)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare vendored scrcpy base with the latest upstream tag
+        shell: pwsh
+        run: ./scripts/check_engine_freshness.ps1 -FailOnDrift

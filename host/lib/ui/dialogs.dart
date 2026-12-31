@@ -8,39 +8,99 @@ Future<String?> showTextInputDialog(
   required String label,
   String? hint,
   String okLabel = 'Connect',
-}) async {
-  final controller = TextEditingController();
+}) {
   return showDialog<String>(
     context: context,
-    builder: (context) => AlertDialog(
-      title: Text(title),
+    builder: (_) => _TextInputDialog(
+      title: title,
+      label: label,
+      hint: hint,
+      okLabel: okLabel,
+    ),
+  );
+}
+
+class _TextInputDialog extends StatefulWidget {
+  const _TextInputDialog({
+    required this.title,
+    required this.label,
+    this.hint,
+    required this.okLabel,
+  });
+
+  final String title;
+  final String label;
+  final String? hint;
+  final String okLabel;
+
+  @override
+  State<_TextInputDialog> createState() => _TextInputDialogState();
+}
+
+class _TextInputDialogState extends State<_TextInputDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
       content: TextField(
-        controller: controller,
+        controller: _controller,
         autofocus: true,
-        decoration: InputDecoration(labelText: label, hintText: hint),
+        decoration: InputDecoration(labelText: widget.label, hintText: widget.hint),
         onSubmitted: (value) => Navigator.of(context).pop(value.trim()),
       ),
       actions: [
         TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-          child: Text(okLabel),
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: Text(widget.okLabel),
         ),
       ],
-    ),
-  );
+    );
+  }
 }
 
 Future<({String hostPort, String code})?> showPairDialog(
   BuildContext context, {
   List<MdnsService> services = const [],
-}) async {
-  final hostController = TextEditingController();
-  final codeController = TextEditingController();
-  final pairing = services.where((s) => s.isPairing).toList();
-  final result = await showDialog<({String hostPort, String code})>(
+}) {
+  return showDialog<({String hostPort, String code})>(
     context: context,
-    builder: (context) => AlertDialog(
+    builder: (_) => _PairDialog(services: services),
+  );
+}
+
+class _PairDialog extends StatefulWidget {
+  const _PairDialog({required this.services});
+
+  final List<MdnsService> services;
+
+  @override
+  State<_PairDialog> createState() => _PairDialogState();
+}
+
+class _PairDialogState extends State<_PairDialog> {
+  final _hostController = TextEditingController();
+  final _codeController = TextEditingController();
+
+  @override
+  void dispose() {
+    _hostController.dispose();
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pairing = widget.services.where((s) => s.isPairing).toList();
+    return AlertDialog(
       title: const Text('Pair wireless debugging'),
       content: SizedBox(
         width: 420,
@@ -65,14 +125,14 @@ Future<({String hostPort, String code})?> showPairDialog(
                   for (final service in pairing)
                     ActionChip(
                       label: Text(service.hostPort),
-                      onPressed: () => hostController.text = service.hostPort,
+                      onPressed: () => _hostController.text = service.hostPort,
                     ),
                 ],
               ),
             ],
             const SizedBox(height: 12),
             TextField(
-              controller: hostController,
+              controller: _hostController,
               decoration: const InputDecoration(
                 labelText: 'Pairing address',
                 hintText: '192.168.1.23:37115',
@@ -80,7 +140,7 @@ Future<({String hostPort, String code})?> showPairDialog(
             ),
             const SizedBox(height: 12),
             TextField(
-              controller: codeController,
+              controller: _codeController,
               decoration: const InputDecoration(labelText: 'Pairing code', hintText: '123456'),
               keyboardType: TextInputType.number,
             ),
@@ -90,13 +150,12 @@ Future<({String hostPort, String code})?> showPairDialog(
       actions: [
         TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop((hostPort: hostController.text.trim(), code: codeController.text.trim())),
+          onPressed: () => Navigator.of(context).pop((hostPort: _hostController.text.trim(), code: _codeController.text.trim())),
           child: const Text('Pair'),
         ),
       ],
-    ),
-  );
-  return result;
+    );
+  }
 }
 
 /// Connect dialog. Discovered `_adb-tls-connect` services are one tap away;
@@ -104,12 +163,35 @@ Future<({String hostPort, String code})?> showPairDialog(
 Future<String?> showConnectDialog(
   BuildContext context, {
   List<MdnsService> services = const [],
-}) async {
-  final controller = TextEditingController();
-  final connectable = services.where((s) => s.isConnect).toList();
+}) {
   return showDialog<String>(
     context: context,
-    builder: (context) => AlertDialog(
+    builder: (_) => _ConnectDialog(services: services),
+  );
+}
+
+class _ConnectDialog extends StatefulWidget {
+  const _ConnectDialog({required this.services});
+
+  final List<MdnsService> services;
+
+  @override
+  State<_ConnectDialog> createState() => _ConnectDialogState();
+}
+
+class _ConnectDialogState extends State<_ConnectDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final connectable = widget.services.where((s) => s.isConnect).toList();
+    return AlertDialog(
       title: const Text('Connect wireless debugging'),
       content: SizedBox(
         width: 420,
@@ -127,7 +209,7 @@ Future<String?> showConnectDialog(
                   for (final service in connectable)
                     ActionChip(
                       label: Text(service.hostPort),
-                      onPressed: () => controller.text = service.hostPort,
+                      onPressed: () => _controller.text = service.hostPort,
                     ),
                 ],
               ),
@@ -142,7 +224,7 @@ Future<String?> showConnectDialog(
                 ),
               ),
             TextField(
-              controller: controller,
+              controller: _controller,
               autofocus: connectable.isEmpty,
               decoration: const InputDecoration(
                 labelText: 'Device address',
@@ -156,12 +238,12 @@ Future<String?> showConnectDialog(
       actions: [
         TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(controller.text.trim()),
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
           child: const Text('Connect'),
         ),
       ],
-    ),
-  );
+    );
+  }
 }
 
 /// Reference for keyboard shortcuts that are otherwise undiscoverable

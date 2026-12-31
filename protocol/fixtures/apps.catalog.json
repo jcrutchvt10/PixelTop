@@ -1,7 +1,7 @@
 {
   "type": "apps.catalog",
   "apps": [
-    { "package": "com.android.chrome", "label": "Chrome", "icon_hash": "a1b2c3", "icon": "iVBORw0KGgo=" },
+    { "package": "com.android.chrome", "label": "Chrome", "icon_hash": "a1b2c3", "icon": "iVBORw0KGgo=", "screen_orientation": -1, "is_launchable": true },
     { "package": "org.mozilla.firefox", "label": "Firefox" }
   ]
 }

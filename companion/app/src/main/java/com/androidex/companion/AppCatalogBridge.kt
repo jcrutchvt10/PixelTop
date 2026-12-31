@@ -2,7 +2,6 @@ package com.androidex.companion
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
@@ -12,7 +11,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class AppCatalogBridge(
     private val context: Context,
@@ -20,14 +21,27 @@ class AppCatalogBridge(
 ) {
     private val tag = "AppCatalogBridge"
     private val executor = Executors.newSingleThreadExecutor()
+    private val generation = AtomicInteger(0)
+    private val iconCache = ConcurrentHashMap<String, Pair<Long, Pair<String, String>>>()
 
     fun sendCatalog(knownIconPackages: Set<String> = emptySet(), knownIconHashes: Map<String, String> = emptyMap()) {
+        val myGen = generation.incrementAndGet()
         executor.execute {
             try {
                 val pm = context.packageManager
                 val processedPackages = mutableSetOf<String>()
                 val batchSize = 12
                 var currentBatch = JSONArray()
+
+                val pkgInfos = try {
+                    pm.getInstalledPackages(0)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                val updateTimes = HashMap<String, Long>(pkgInfos.size)
+                for (pi in pkgInfos) {
+                    updateTimes[pi.packageName] = pi.lastUpdateTime
+                }
 
                 val intent = Intent(Intent.ACTION_MAIN, null).apply {
                     addCategory(Intent.CATEGORY_LAUNCHER)
@@ -36,9 +50,9 @@ class AppCatalogBridge(
                 Log.i(tag, "found ${resolveInfos.size} launcher activities")
 
                 for (info in resolveInfos) {
+                    if (generation.get() != myGen) return@execute
                     val pkg = info.activityInfo.packageName
-                    if (processedPackages.contains(pkg)) continue
-                    processedPackages.add(pkg)
+                    if (!processedPackages.add(pkg)) continue
 
                     val label = try {
                         info.loadLabel(pm).toString()
@@ -46,15 +60,19 @@ class AppCatalogBridge(
                         pkg.substringAfterLast('.')
                     }
 
-                    val iconData = try { drawableToIconData(info.loadIcon(pm)) } catch (_: Exception) { null }
-                    val knownHash = knownIconHashes[pkg]
-                    val shouldSendIcon = iconData != null && (knownHash == null || knownHash != iconData.second) && !knownIconPackages.contains(pkg)
+                    val lastUpdate = updateTimes[pkg] ?: 0L
+                    val iconData = cachedIconData(pkg, lastUpdate) {
+                        try { drawableToIconData(info.loadIcon(pm)) } catch (_: Exception) { null }
+                    }
+                    val sendIcon = shouldSendIcon(pkg, iconData?.second, knownIconPackages, knownIconHashes)
 
                     val appObj = JSONObject().apply {
                         put("package", pkg)
                         put("label", label)
+                        put("is_launchable", true)
+                        put("screen_orientation", info.activityInfo.screenOrientation)
                         if (iconData != null) put("icon_hash", iconData.second)
-                        if (shouldSendIcon) put("icon", iconData!!.first)
+                        if (sendIcon && iconData != null) put("icon", iconData.first)
                     }
                     currentBatch.put(appObj)
 
@@ -65,12 +83,16 @@ class AppCatalogBridge(
                     }
                 }
 
-                val installedApps = pm.getInstalledApplications(0)
+                val installedApps = if (pkgInfos.isNotEmpty()) {
+                    pkgInfos.mapNotNull { it.applicationInfo }
+                } else {
+                    pm.getInstalledApplications(0)
+                }
                 Log.i(tag, "found ${installedApps.size} installed applications total")
                 for (appInfo in installedApps) {
+                    if (generation.get() != myGen) return@execute
                     val pkg = appInfo.packageName
-                    if (processedPackages.contains(pkg)) continue
-                    processedPackages.add(pkg)
+                    if (!processedPackages.add(pkg)) continue
 
                     val label = try {
                         appInfo.loadLabel(pm).toString()
@@ -78,15 +100,22 @@ class AppCatalogBridge(
                         pkg.substringAfterLast('.')
                     }
 
-                    val iconData = try { drawableToIconData(appInfo.loadIcon(pm)) } catch (_: Exception) { null }
-                    val knownHash = knownIconHashes[pkg]
-                    val shouldSendIcon = iconData != null && (knownHash == null || knownHash != iconData.second) && !knownIconPackages.contains(pkg)
+                    val lastUpdate = updateTimes[pkg] ?: 0L
+                    val iconData = if (appInfo.icon != 0) {
+                        cachedIconData(pkg, lastUpdate) {
+                            try { drawableToIconData(appInfo.loadIcon(pm)) } catch (_: Exception) { null }
+                        }
+                    } else {
+                        null
+                    }
+                    val sendIcon = shouldSendIcon(pkg, iconData?.second, knownIconPackages, knownIconHashes)
 
                     val appObj = JSONObject().apply {
                         put("package", pkg)
                         put("label", label)
+                        put("is_launchable", false)
                         if (iconData != null) put("icon_hash", iconData.second)
-                        if (shouldSendIcon) put("icon", iconData!!.first)
+                        if (sendIcon && iconData != null) put("icon", iconData.first)
                     }
                     currentBatch.put(appObj)
 
@@ -97,14 +126,32 @@ class AppCatalogBridge(
                     }
                 }
 
-                if (currentBatch.length() > 0) {
+                if (generation.get() == myGen && currentBatch.length() > 0) {
                     sendBatch(currentBatch)
                 }
                 Log.i(tag, "finished sending app catalog (${processedPackages.size} apps total)")
+            } catch (_: InterruptedException) {
+                // Stopped during shutdown.
             } catch (e: Exception) {
                 Log.e(tag, "failed to send app catalog: ${e.message}", e)
             }
         }
+    }
+
+    private fun cachedIconData(
+        pkg: String,
+        lastUpdateTime: Long,
+        render: () -> Pair<String, String>?,
+    ): Pair<String, String>? {
+        val cached = iconCache[pkg]
+        if (cached != null && lastUpdateTime > 0L && cached.first == lastUpdateTime) {
+            return cached.second
+        }
+        val rendered = render() ?: return null
+        if (lastUpdateTime > 0L) {
+            iconCache[pkg] = lastUpdateTime to rendered
+        }
+        return rendered
     }
 
     private fun sendBatch(apps: JSONArray) {
@@ -131,6 +178,27 @@ class AppCatalogBridge(
     }
 
     fun stop() {
+        generation.incrementAndGet()
         executor.shutdownNow()
+        iconCache.clear()
+    }
+
+    companion object {
+        /**
+         * Compare icon hash first so updated app icons are re-sent even when
+         * the package is already present on the host; fall back to
+         * [knownIconPackages] only if the host did not report a hash.
+         */
+        fun shouldSendIcon(
+            pkg: String,
+            hash: String?,
+            knownIconPackages: Set<String>,
+            knownIconHashes: Map<String, String>,
+        ): Boolean {
+            if (hash == null) return false
+            val knownHash = knownIconHashes[pkg]
+            if (knownHash != null) return knownHash != hash
+            return !knownIconPackages.contains(pkg)
+        }
     }
 }

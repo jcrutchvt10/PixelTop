@@ -1,0 +1,8 @@
+# winget community manifest (placeholder URLs - fill in after the first release).
+# Submit three files under manifests/a/AndroidDesktop/AndroidDesktop/<version>/
+# in microsoft/winget-pkgs after the GitHub release ships the .msix.
+PackageIdentifier: AndroidDesktop.AndroidDesktop
+PackageVersion: 1.0.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0

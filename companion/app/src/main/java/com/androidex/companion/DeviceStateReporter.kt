@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -15,12 +16,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 
 class DeviceStateReporter(private val context: Context, private val send: (JSONObject) -> Boolean) {
     private val handler = Handler(Looper.getMainLooper())
     private var registered = false
+    private var torchRegistered = false
+    @Volatile
+    private var torchEnabled = false
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -29,24 +34,60 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
         }
     }
 
+    private val debouncedStateRunnable = Runnable { sendStatesAndBattery() }
+    private val debouncedVolumeRunnable = Runnable { sendVolumeUpdate() }
+
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
-                sendStatesAndBattery()
+                scheduleStatesAndBattery()
+            }
+        }
+    }
+
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == VOLUME_CHANGED_ACTION) {
+                handler.removeCallbacks(debouncedVolumeRunnable)
+                handler.postDelayed(debouncedVolumeRunnable, 150L)
+            }
+        }
+    }
+
+    private val torchCallback = object : CameraManager.TorchCallback() {
+        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+            if (torchEnabled != enabled) {
+                torchEnabled = enabled
+                scheduleStatesAndBattery()
             }
         }
     }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { sendStatesAndBattery() }
-        override fun onLost(network: Network) { sendStatesAndBattery() }
-        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) { sendStatesAndBattery() }
+        override fun onAvailable(network: Network) { scheduleStatesAndBattery() }
+        override fun onLost(network: Network) { scheduleStatesAndBattery() }
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) { scheduleStatesAndBattery() }
+    }
+
+    private fun scheduleStatesAndBattery() {
+        handler.removeCallbacks(debouncedStateRunnable)
+        handler.postDelayed(debouncedStateRunnable, 500L)
     }
 
     fun start() {
         if (!registered) {
-            val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-            context.registerReceiver(batteryReceiver, filter)
+            ContextCompat.registerReceiver(
+                context,
+                batteryReceiver,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            ContextCompat.registerReceiver(
+                context,
+                volumeReceiver,
+                IntentFilter(VOLUME_CHANGED_ACTION),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
             try {
                 val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 val request = NetworkRequest.Builder().build()
@@ -54,6 +95,11 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
             } catch (_: Exception) {
                 // Connectivity updates will still be covered by periodic ticker.
             }
+            try {
+                val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                cameraManager.registerTorchCallback(torchCallback, handler)
+                torchRegistered = true
+            } catch (_: Exception) {}
             registered = true
         }
         handler.removeCallbacks(ticker)
@@ -63,38 +109,49 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
 
     fun stop() {
         handler.removeCallbacks(ticker)
+        handler.removeCallbacks(debouncedStateRunnable)
+        handler.removeCallbacks(debouncedVolumeRunnable)
         if (registered) {
-            try {
-                context.unregisterReceiver(batteryReceiver)
-            } catch (_: IllegalArgumentException) {
-                // Already unregistered.
-            }
+            try { context.unregisterReceiver(batteryReceiver) } catch (_: IllegalArgumentException) {}
+            try { context.unregisterReceiver(volumeReceiver) } catch (_: IllegalArgumentException) {}
             try {
                 val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 connectivity.unregisterNetworkCallback(networkCallback)
-            } catch (_: Exception) {
+            } catch (_: Exception) {}
+            if (torchRegistered) {
+                try {
+                    val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                    cameraManager.unregisterTorchCallback(torchCallback)
+                } catch (_: Exception) {}
+                torchRegistered = false
             }
             registered = false
         }
     }
 
     fun sendAll() {
-        sendBatterySmall()
-        sendBatteryUpdate()
+        val battery = batteryIntent()
+        val states = statesJson()
+        if (battery != null) {
+            sendBatterySmall(battery, states)
+            sendBatteryUpdate(battery, states)
+        }
         sendVolumeUpdate()
         sendPermissions()
     }
 
     private fun sendStatesAndBattery() {
-        sendBatteryUpdate()
+        val battery = batteryIntent()
+        if (battery != null) {
+            sendBatteryUpdate(battery, statesJson())
+        }
         sendVolumeUpdate()
     }
 
     private fun batteryIntent(): Intent? =
         context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
-    private fun sendBatterySmall() {
-        val battery = batteryIntent() ?: return
+    private fun sendBatterySmall(battery: Intent, states: JSONObject) {
         val level = battery.getIntExtra("level", 0)
         val scale = battery.getIntExtra("scale", 100).coerceAtLeast(1)
         val status = battery.getIntExtra("status", 0)
@@ -106,12 +163,11 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
             .put("charging", status == 2 || status == 5)
             .put("plugged", plugged)
             .put("battery_saver", saver)
-            .put("states", statesJson())
+            .put("states", states)
         send(message)
     }
 
-    private fun sendBatteryUpdate() {
-        val battery = batteryIntent() ?: return
+    private fun sendBatteryUpdate(battery: Intent, states: JSONObject) {
         val level = battery.getIntExtra("level", 0)
         val scale = battery.getIntExtra("scale", 100).coerceAtLeast(1)
         val status = battery.getIntExtra("status", 0)
@@ -134,7 +190,7 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
                 .put("technology", technology)
                 .put("plug_type", plugTypeName(plugged))
                 .put("battery_saver", batterySaverEnabled()))
-            .put("states", statesJson())
+            .put("states", states)
         send(message)
     }
 
@@ -163,7 +219,7 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
         val capabilities = activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
         val wifiEnabled = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         val mobileData = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true
-        val wifiName = readWifiName()
+        val wifiName = readWifiName(capabilities)
         val (bluetoothEnabled, bluetoothName) = readBluetooth()
         val airplane = try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
@@ -193,12 +249,19 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
             .put("mute", mute)
             .put("rotation_lock", rotationLock)
             .put("location", location)
-            .put("torch", false)
+            .put("torch", torchEnabled)
     }
 
-    private fun readWifiName(): String {
+    private fun readWifiName(capabilities: NetworkCapabilities?): String {
         return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val info = capabilities?.transportInfo as? android.net.wifi.WifiInfo
+                val ssid = info?.ssid?.trim('"')?.takeIf { it != "<unknown ssid>" && it.isNotBlank() }
+                if (ssid != null) return ssid
+            }
+            @Suppress("DEPRECATION")
             val manager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            @Suppress("DEPRECATION")
             manager.connectionInfo?.ssid?.trim('"')?.takeIf { it != "<unknown ssid>" && it.isNotBlank() } ?: ""
         } catch (_: Exception) {
             ""
@@ -311,5 +374,9 @@ class DeviceStateReporter(private val context: Context, private val send: (JSONO
         2 -> "USB"
         4 -> "Wireless"
         else -> "None"
+    }
+
+    companion object {
+        private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
     }
 }

@@ -17,6 +17,8 @@ import '../src/desktop_settings_service.dart';
 import '../src/engine_locator.dart';
 import '../src/protocol.dart';
 import '../src/scrcpy_manager.dart';
+import '../src/session_store.dart' show decodeSession;
+import '../src/app_location_tracker.dart';
 import '../src/virtual_display_policy.dart';
 import '../src/win32_window_service.dart';
 
@@ -70,6 +72,10 @@ abstract final class AndroidKeycodes {
 }
 
 class DexController extends ChangeNotifier {
+  /// Phone density assumed when the connected device's density is unknown
+  /// (matches DesktopSettingsService.resolvedDensity's fallback).
+  static const int deviceDensityFallback = 320;
+
   DexController({this.onWindowExited, this.autoLaunchPackage});
 
   final VoidCallback? onWindowExited;
@@ -100,6 +106,10 @@ class DexController extends ChangeNotifier {
   AdbClient? _adb;
   VirtualDisplayPolicy? _displayPolicy;
   final _portraitLockedCache = <String, bool>{};
+  /// One-shot deferred density retries keyed by window id: the 1.5 s
+  /// rate-limit below must never silently eat the only commit a texture
+  /// window ever gets (its one-shot initial commit).
+  final _densityRetryTimers = <String, Timer>{};
   AdbClient get adb {
     final client = _adb;
     if (client == null) {
@@ -115,6 +125,160 @@ class DexController extends ChangeNotifier {
   int _busyDepth = 0;
   String? lastError;
   String? statusMessage;
+
+  /// True when `su -c id` reports `uid=0` on the currently selected device.
+  bool deviceRooted = false;
+
+  static const MethodChannel _shellChannel = MethodChannel('androidex/shell');
+
+  void _initShellChannel() {
+    _shellChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'closeRequested':
+          try {
+            await shutdown().timeout(const Duration(milliseconds: 1200));
+          } catch (_) {}
+          try {
+            await _shellChannel.invokeMethod<void>('confirmClose');
+          } catch (_) {}
+          return null;
+        case 'filesDropped':
+          final raw = call.arguments;
+          if (raw is List) {
+            final paths = raw.map((e) => e.toString()).where((p) => p.isNotEmpty).toList();
+            if (paths.isNotEmpty) {
+              unawaited(handleDroppedFiles(paths));
+            }
+          }
+          return null;
+      }
+      return null;
+    });
+  }
+
+  /// Cycles keyboard/z-order focus across open windows (`Ctrl+Tab`).
+  void cycleFocusedWindow({bool reverse = false}) {
+    final wins = openWindows;
+    if (wins.isEmpty) return;
+    final idx = wins.indexWhere((w) => w.id == focusedWindowId);
+    final nextIdx = idx < 0
+        ? 0
+        : (idx + (reverse ? -1 : 1) + wins.length) % wins.length;
+    setFocusedWindow(wins[nextIdx].id);
+  }
+
+  /// Pulls the Android clipboard into the Windows clipboard on demand
+  /// (`Ctrl+Shift+C`) using scrcpy's `TYPE_GET_CLIPBOARD` control message.
+  Future<void> copyFromFocusedWindow() async {
+    final window = focusedWindow;
+    final client = window?.streamClient;
+    if (window == null || client == null) {
+      statusMessage = 'Focus a texture app window first to copy from Android.';
+      notifyListeners();
+      return;
+    }
+    final text = await client.requestClipboard(copy: true);
+    if (text == null || text.isEmpty) {
+      statusMessage = 'Android clipboard is empty.';
+      notifyListeners();
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: text));
+    statusMessage = 'Copied ${text.length} chars from ${window.package ?? 'Android'} to PC clipboard.';
+    notifyListeners();
+  }
+
+  /// Handles files dragged from Windows Explorer onto the Android Desktop window:
+  /// - `.apk` files are installed via `adb install -r`
+  /// - other files are pushed to `/sdcard/Download/<name>` and registered with
+  ///   Android's MediaScanner via scrcpy 5.2 `TYPE_SCAN_FILE` (with `am broadcast` fallback).
+  Future<void> handleDroppedFiles(List<String> paths) async {
+    final device = selected?.device;
+    final adbExe = _adb?.adbPath;
+    if (device == null || adbExe == null || paths.isEmpty) return;
+    await _guard(() async {
+      var installed = 0;
+      var pushed = 0;
+      for (final localPath in paths) {
+        final f = File(localPath);
+        if (!await f.exists()) continue;
+        final name = localPath.split(RegExp(r'[/\\]')).last;
+        if (name.toLowerCase().endsWith('.apk')) {
+          final r = await Process.run(adbExe, ['-s', device.id, 'install', '-r', localPath]);
+          if (r.exitCode == 0) {
+            installed++;
+            _scrcpy?.appendExternalLog('drop-install OK: $name');
+          } else {
+            _scrcpy?.appendExternalLog('drop-install FAILED ($name): ${r.stderr}');
+          }
+        } else {
+          final remote = '/sdcard/Download/$name';
+          final r = await Process.run(adbExe, ['-s', device.id, 'push', localPath, remote]);
+          if (r.exitCode == 0) {
+            pushed++;
+            final sc = focusedWindow?.streamClient;
+            if (sc != null) {
+              sc.scanFile(remote);
+            } else {
+              try {
+                await adb.shell(
+                  device.id,
+                  'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$remote"',
+                );
+              } catch (_) {}
+            }
+            _scrcpy?.appendExternalLog('drop-push OK: $name -> $remote');
+          } else {
+            _scrcpy?.appendExternalLog('drop-push FAILED ($name): ${r.stderr}');
+          }
+        }
+      }
+      final parts = <String>[
+        if (installed > 0) 'installed $installed APK(s)',
+        if (pushed > 0) 'sent $pushed file(s) to /sdcard/Download',
+      ];
+      if (parts.isNotEmpty) {
+        statusMessage = 'Drag & drop: ${parts.join(', ')}.';
+      }
+    });
+  }
+
+  /// One-click install of the bundled KernelSU `AndroidDesktopWM` module on a
+  /// rooted Pixel so virtual-display windowing defaults persist cleanly across boots.
+  Future<void> installKernelSuModule() async {
+    final device = selected?.device;
+    final adbExe = _adb?.adbPath;
+    if (device == null || adbExe == null) return;
+    await _guard(() async {
+      final modDir = Directory('${Directory.current.path}${Platform.pathSeparator}scripts${Platform.pathSeparator}kernelsu${Platform.pathSeparator}AndroidDesktopWM');
+      if (!await modDir.exists()) {
+        throw StateError('KernelSU module directory not found at ${modDir.path}');
+      }
+      await adb.shell(device.id, 'su -c "mkdir -p /data/adb/modules/AndroidDesktopWM"');
+      for (final name in ['module.prop', 'service.sh', 'uninstall.sh']) {
+        final f = File('${modDir.path}${Platform.pathSeparator}$name');
+        if (!await f.exists()) continue;
+        final tmp = '/data/local/tmp/adwm_$name';
+        final push = await Process.run(adbExe, ['-s', device.id, 'push', f.path, tmp]);
+        if (push.exitCode != 0) throw StateError('adb push $name failed: ${push.stderr}');
+        await adb.shell(
+          device.id,
+          'su -c "cp $tmp /data/adb/modules/AndroidDesktopWM/$name && chmod 755 /data/adb/modules/AndroidDesktopWM/$name && rm -f $tmp"',
+        );
+      }
+      statusMessage = 'Installed KernelSU AndroidDesktopWM module (takes effect next reboot).';
+      _scrcpy?.appendExternalLog('kernelsu: installed /data/adb/modules/AndroidDesktopWM');
+    });
+  }
+
+  /// Current Windows monitor `devicePixelRatio` reported by the shell.
+  /// Drives auto-aware Android VD density and dynamic launch bitrate.
+  double hostDpr = 1.0;
+
+  void updateHostDpr(double dpr) {
+    if (!dpr.isFinite || dpr <= 0) return;
+    hostDpr = dpr;
+  }
 
   /// Id of the app window the user last interacted with (drives the dock's
   /// Back/Home/Recents buttons). Maintained by the window layer.
@@ -229,6 +393,7 @@ class DexController extends ChangeNotifier {
     // Rooted-device accelerator, default off; only retries FAILED shell cmds.
     _adb!.rootFallback = DesktopSettingsService.instance.useRootFallback;
     DesktopSettingsService.instance.addListener(_syncRootFallback);
+    _initShellChannel();
     await AppIconService.instance.init();
     await AppPrefsService.instance.init();
     _scrcpy?.appendExternalLog('adb=$adbPath');
@@ -263,7 +428,12 @@ class DexController extends ChangeNotifier {
     }
     if (deviceId == null || client == null) return;
     try {
-      final out = await client.shell(deviceId, "ps -A -o PID,ARGS | grep scrcpy-server | grep -v grep");
+      // Match both spelling the server appears under: the pushed jar path
+      // (sh -c wrapper) and the VM identity string in the actual JVM cmdline.
+      final out = await client.shell(
+        deviceId,
+        "ps -A -o PID,ARGS | grep -E 'scrcpy-server|com\\.genymobile\\.scrcpy\\.Server' | grep -v grep",
+      );
       final pids = <String>[];
       for (final line in const LineSplitter().convert(out)) {
         final t = line.trim();
@@ -283,13 +453,18 @@ class DexController extends ChangeNotifier {
   Future<void> _sweepOrphanEngines() async {
     final dir = engine?.directory;
     if (dir == null || !Platform.isWindows) return;
-    final script = 'Get-CimInstance Win32_Process -Filter "Name=\'scrcpy.exe\'" | '
-        'Where-Object { \$_.ExecutablePath -like \'$dir*\' } | '
-        'ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }';
+    const script = r'''
+$dir = $env:ANDROID_DESKTOP_SWEEP_DIR
+if ([string]::IsNullOrEmpty($dir)) { exit 0 }
+Get-CimInstance Win32_Process -Filter "Name='scrcpy.exe'" |
+  Where-Object { $_.ExecutablePath -like ($dir + '*') } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+''';
     try {
       final result = await Process.start(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', script],
+        environment: {'ANDROID_DESKTOP_SWEEP_DIR': dir},
         runInShell: false,
       ).timeout(const Duration(seconds: 20));
       final code = await result.exitCode.timeout(const Duration(seconds: 20));
@@ -361,16 +536,39 @@ class DexController extends ChangeNotifier {
       // device set is unchanged (pm list is the expensive part); manual
       // refresh and newly-appeared devices always rescan.
       final previousById = {for (final d in devices) d.device.id: d};
-      final userPkgs = await Future.wait(readyDevices.map((d) async {
+      // Launchable filter: one shell call per device per rescan; cached
+      // apps skip it entirely (their cached lists are already filtered).
+      final launchable = await Future.wait(readyDevices.map((d) async {
         final prev = previousById[d.id];
-        if (prev != null && !manual) return prev.userPackages;
-        try { return await client.listPackages(d.id, thirdParty: true); } catch (_) { return <String>[]; }
+        if (prev != null && !manual) return null;
+        try { return await client.listLaunchablePackages(d.id); } catch (_) { return null; }
       }));
-      final systemPkgs = await Future.wait(readyDevices.map((d) async {
-        final prev = previousById[d.id];
-        if (prev != null && !manual) return prev.systemPackages;
-        try { return await client.listSystemPackages(d.id); } catch (_) { return <String>[]; }
-      }));
+      List<String> filterLaunchable(List<String> pkgs, Set<String>? allow) =>
+          allow == null ? pkgs : pkgs.where(allow.contains).toList();
+      final userPkgs = await Future.wait([
+        for (var i = 0; i < readyDevices.length; i++)
+          () async {
+            final d = readyDevices[i];
+            final prev = previousById[d.id];
+            if (prev != null && !manual) return prev.userPackages;
+            try {
+              final pkgs = await client.listPackages(d.id, thirdParty: true);
+              return filterLaunchable(pkgs, launchable[i]);
+            } catch (_) { return <String>[]; }
+          }(),
+      ]);
+      final systemPkgs = await Future.wait([
+        for (var i = 0; i < readyDevices.length; i++)
+          () async {
+            final d = readyDevices[i];
+            final prev = previousById[d.id];
+            if (prev != null && !manual) return prev.systemPackages;
+            try {
+              final pkgs = await client.listSystemPackages(d.id);
+              return filterLaunchable(pkgs, launchable[i]);
+            } catch (_) { return <String>[]; }
+          }(),
+      ]);
       final next = <DeviceModel>[
         for (var i = 0; i < readyDevices.length; i++)
           DeviceModel(
@@ -396,9 +594,29 @@ class DexController extends ChangeNotifier {
       if (deviceIdsChanged) {
         tunnelReady = false;
         _companionSetupAttempted = false;
+        final currentIds = devices.map((d) => d.device.id).toSet();
+        for (final prevId in previousById.keys) {
+          if (!currentIds.contains(prevId)) {
+            _displayPolicy?.clearDisplayCache(prevId);
+          }
+        }
       }
       final ready = selected;
       if (ready != null) {
+        if (deviceIdsChanged) {
+          // Probe root (`su -c id`) once per connected device so rooted Pixels
+          // automatically get root fallback for privileged wm/settings/companion ops.
+          try {
+            final idOut = await client.shell(ready.device.id, 'su -c id');
+            deviceRooted = idOut.contains('uid=0');
+            if (deviceRooted && !DesktopSettingsService.instance.useRootFallback) {
+              _adb?.rootFallback = true;
+              _scrcpy?.appendExternalLog('root detected on ${ready.model}; enabled root fallback');
+            }
+          } catch (_) {
+            deviceRooted = false;
+          }
+        }
         // If the previous session died without restoring the phone-wide
         // windowing globals, put them back before (possibly) re-applying.
         await _displayPolicy?.restoreAfterUncleanShutdown(ready.device.id);
@@ -437,6 +655,8 @@ class DexController extends ChangeNotifier {
           final autoPortraitLocked = await isPortraitLockedPackage(selected!.device.id, auto);
           await scrcpy.launchApp(selected!.device.id, auto,
               densityOverride: effectiveDisplayDensity,
+              hostDpr: hostDpr,
+              deviceModel: selected!.model,
               portraitLocked: autoPortraitLocked,
               useTexture: DesktopSettingsService.instance.renderMode == 'texture');
           unawaited(refreshAppLocation(auto));
@@ -530,60 +750,92 @@ class DexController extends ChangeNotifier {
     });
   }
 
+  /// The desktop-session window if one is running, else null.
+  RunningWindow? get desktopSessionWindow {
+    final manager = _scrcpy;
+    if (manager == null) return null;
+    for (final w in manager.windows) {
+      if (w.isDesktop) return w;
+    }
+    return null;
+  }
+
+  bool get desktopSessionActive => desktopSessionWindow != null;
+
+  /// Toggle the full-desktop (DeX-style) session. Opens Android's desktop
+  /// mode on its own virtual display, or re-focuses the existing one.
+  Future<void> toggleDesktopSession() async {
+    final existing = desktopSessionWindow;
+    if (existing != null) {
+      if (existing.hwnd != null && existing.hwnd != 0) {
+        Win32WindowService.bringChildToFront(existing.hwnd!);
+      }
+      setFocusedWindow(existing.id);
+      return;
+    }
+    final device = selected;
+    if (device == null) return;
+    await _guard(() async {
+      statusMessage = 'Launching Android desktop mode (experimental).';
+      await scrcpy.launchDesktop(
+        device.device.id,
+        hostDpr: hostDpr,
+        densityOverride: effectiveDisplayDensity,
+        deviceModel: device.model,
+        useTexture: DesktopSettingsService.instance.renderMode == 'texture',
+      );
+    });
+  }
+
+  /// Launch [package] into an already-open desktop session VD.
+  /// Returns false when no session is open or the VD id is not known yet.
+  Future<bool> _launchIntoDesktop(String package, {bool forceStop = false, bool multiInstance = false}) async {
+    final session = desktopSessionWindow;
+    final displayId = session?.virtualDisplayId;
+    if (session == null || displayId == null) return false;
+    final device = selected!.device;
+    final component = await _resolveMainActivity(device.id, package);
+    final flags = <String>[
+      if (forceStop) '-S',
+      '--display', '$displayId',
+      '-a', 'android.intent.action.MAIN',
+      '-c', 'android.intent.category.LAUNCHER',
+      if (multiInstance) '--activity-multiple-task',
+      if (component != null) ...['-n', component] else ...['-p', package],
+    ];
+    try {
+      final out = await adb.shell(device.id, 'am start ${flags.join(' ')}');
+      _scrcpy?.appendExternalLog('desktop launch $package -> display $displayId => ${out.trim()}');
+      return true;
+    } catch (e) {
+      _scrcpy?.appendExternalLog('desktop launch of $package FAILED: $e');
+      return false;
+    }
+  }
+
+  /// Experimental: launch Android's native desktop mode (Android 16 QPR3+ /
+  /// 17) on a dedicated virtual display streamed into a window. Requires a
+  /// 5.2+ engine (--vd-desktop-mode). The phone keeps its own display; the
+  /// desktop lives on the virtual display like any app window.
+  Future<void> launchDesktopMode() => toggleDesktopSession();
+
+  /// Per-package display location (0 = phone, N = virtual display).
+  late final AppLocationTracker appLocationsTracker = AppLocationTracker(focusMap: () => companion.displayFocus);
+
   /// Which displays an app's tasks currently live on (0 = the phone's own
   /// screen). Empty when unknown.
-  Future<Set<int>> appDisplays(String package) async {
-    // Companion-reported foreground map first (UsageStats, per display):
-    // cheap and stable. Falls through to dumpsys scraping when the package
-    // is not currently focused anywhere (background tasks have no focus
-    // frame, but dumpsys still knows which display their task sits on).
-    final focusMap = companion.displayFocus;
-    if (focusMap.isNotEmpty) {
-      final focused = focusMap.entries.where((e) => e.value == package).map((e) => e.key).toSet();
-      if (focused.isNotEmpty) return focused;
-    }
-    final device = selected?.device;
-    if (device == null) return const {};
-    try {
-      final out = await adb.shell(device.id, 'dumpsys activity activities');
-      var currentDisplay = 0;
-      final displays = <int>{};
-      for (final rawLine in const LineSplitter().convert(out)) {
-        final displayMatch = RegExp(r'Display #(\d+)').firstMatch(rawLine);
-        if (displayMatch != null) {
-          currentDisplay = int.tryParse(displayMatch.group(1)!) ?? currentDisplay;
-          continue;
-        }
-        if ((rawLine.contains('ResumedActivity') ||
-                rawLine.contains('mFocusedApp') ||
-                rawLine.contains('topResumedActivity')) &&
-            rawLine.contains(package)) {
-          displays.add(currentDisplay);
-        }
-      }
-      return displays;
-    } catch (_) {
-      return const {};
-    }
-  }
+  Future<Set<int>> appDisplays(String package) => appLocationsTracker.displays(package, adbSider: _adb, deviceId: selected?.device.id);
 
   /// Display an app currently lives on, or null when unknown. 0 = the phone.
-  Future<int?> appDisplay(String package) async {
-    final displays = await appDisplays(package);
-    if (displays.isEmpty) return null;
-    return displays.contains(0) ? 0 : displays.first;
-  }
+  Future<int?> appDisplay(String package) => appLocationsTracker.display(package, adbSider: _adb, deviceId: selected?.device.id);
 
-  /// Where each app currently lives, refreshed on focus and after launches.
-  final Map<String, Set<int>> appLocations = {};
+  Map<String, Set<int>> get appLocations => appLocationsTracker.locations;
 
-  bool isAppOnPhone(String? package) =>
-      package != null && (appLocations[package]?.contains(0) ?? false);
+  bool isAppOnPhone(String? package) => appLocationsTracker.isOnPhone(package);
 
   Future<void> refreshAppLocation(String? package) async {
     if (package == null) return;
-    final displays = await appDisplays(package);
-    appLocations[package] = displays;
+    await appLocationsTracker.refresh(package, adbSider: _adb, deviceId: selected?.device.id);
     notifyListeners();
   }
 
@@ -633,9 +885,26 @@ class DexController extends ChangeNotifier {
 
   int get effectiveDisplayDensity {
     final s = DesktopSettingsService.instance;
-    // Auto resolves against the configured VD width here; resize commits
-    // refine per-window via applyAutoDensity.
-    return s.resolvedDensity(deviceDensity: selected?.displayDensity, vdWidthPx: s.displayWidth);
+    return s.resolvedDensity(
+      deviceDensity: selected?.displayDensity,
+      vdWidthPx: s.displayWidth,
+      hostDpr: hostDpr,
+    );
+  }
+
+  /// Target Android density for [window] under current settings and [hostDpr].
+  /// Uses host-matched Auto DPI (`160 * hostDpr * androidScaleFactor`) for all
+  /// windows — including portrait-locked texture windows — so 1 Android dp ==
+  /// 1 Windows logical px with zero downscaling blur.
+  int targetDensityForWindow(RunningWindow window, {int? widthPx, double? hostDpr}) {
+    final s = DesktopSettingsService.instance;
+    final dpr = hostDpr ?? this.hostDpr;
+    final deviceModel = _deviceById(window.deviceId);
+    return s.resolvedDensity(
+      deviceDensity: deviceModel?.displayDensity ?? selected?.displayDensity,
+      vdWidthPx: widthPx ?? s.displayWidth,
+      hostDpr: dpr,
+    );
   }
 
   /// Portrait-lock probe from the APK manifest (static
@@ -679,8 +948,14 @@ class DexController extends ChangeNotifier {
     final key = '$deviceId|$package';
     final cached = _portraitLockedCache[key];
     if (cached != null) return cached;
+    final fromCatalog = AppIconService.instance.isPortraitLocked(package);
+    if (fromCatalog != null) {
+      _portraitLockedCache[key] = fromCatalog;
+      return fromCatalog;
+    }
     final locked = await _queryPortraitLocked(deviceId, package);
     _portraitLockedCache[key] = locked;
+    AppIconService.instance.saveOrientation(package, locked ? 1 : -1);
     return locked;
   }
 
@@ -690,10 +965,14 @@ class DexController extends ChangeNotifier {
   Future<void> probePortraitLockedAfterStart(RunningWindow window) async {
     final pkg = window.package;
     if (pkg == null || window.portraitLocked) return;
+    if (AppPrefsService.instance.fillWindow(pkg)) return;
     final locked = await isPortraitLockedPackage(window.deviceId, pkg);
     if (locked) {
       window.portraitLocked = true;
       notifyListeners();
+      if (window.streamClient != null) {
+        unawaited(applyAutoDensity(window, window.streamClient?.frameWidth ?? 0));
+      }
     }
   }
 
@@ -706,20 +985,46 @@ class DexController extends ChangeNotifier {
       return;
     }
     await _guard(() async {
+      // Desktop-first default: if the user enabled it, make sure the full
+      // desktop session exists, then route the launch into it instead of
+      // opening another per-app window.
+      if (DesktopSettingsService.instance.launchInDesktop && desktopSessionWindow == null) {
+        await scrcpy.launchDesktop(
+          device.device.id,
+          hostDpr: hostDpr,
+          densityOverride: effectiveDisplayDensity,
+          deviceModel: device.model,
+          useTexture: DesktopSettingsService.instance.renderMode == 'texture',
+        );
+        // The desktop VD id arrives asynchronously from the engine log;
+        // give it a moment before routing the app into it.
+        for (var i = 0; i < 40 && desktopSessionWindow?.virtualDisplayId == null; i++) {
+          await Future.delayed(const Duration(milliseconds: 100));
+        }
+      }
+      if (await _launchIntoDesktop(package, forceStop: forceStop, multiInstance: multiInstance)) {
+        _saveSession();
+        unawaited(refreshAppLocation(package));
+        return;
+      }
       if (DesktopSettingsService.instance.applyWindowingPolicy) {
         await _displayPolicy?.applyDeviceDefaults(device.device.id);
       }
-      final portraitLocked = await isPortraitLockedPackage(device.device.id, package);
+      final fillWindow = AppPrefsService.instance.fillWindow(package);
+      final portraitLocked = !fillWindow && await isPortraitLockedPackage(device.device.id, package);
+      final useTexture = DesktopSettingsService.instance.renderMode == 'texture';
       await scrcpy.launchApp(
         device.device.id,
         package,
         forceStop: forceStop,
         multiInstance: multiInstance,
         densityOverride: effectiveDisplayDensity,
+        hostDpr: hostDpr,
         imePolicyOverride: AppPrefsService.instance.imePolicy(package),
         audioEnabledOverride: AppPrefsService.instance.audioEnabled(package),
+        deviceModel: device.model,
         portraitLocked: portraitLocked,
-        useTexture: DesktopSettingsService.instance.renderMode == 'texture',
+        useTexture: useTexture,
       );
       _saveSession();
       unawaited(refreshAppLocation(package));
@@ -727,6 +1032,7 @@ class DexController extends ChangeNotifier {
   }
 
   void closeWindow(String id) {
+    _cancelDensityRetry(id);
     scrcpy.close(id);
     if (focusedWindowId == id) {
       focusedWindowId = null;
@@ -758,13 +1064,15 @@ class DexController extends ChangeNotifier {
     });
   }
 
+  final Map<String, Completer<bool>> _pendingClipboardAcks = {};
+
   /// Paste the PC clipboard into the focused app window, unicode-safe:
-  /// the companion sets the device clipboard, then Ctrl+V is injected as a
-  /// chord on that window's virtual display. Covers emoji/CJK/dead keys
-  /// that raw PC key events cannot express.
+  /// the companion sets the device clipboard and acknowledges before
+  /// KEYCODE_PASTE (279) is injected on that window's virtual display.
+  /// Covers emoji/CJK/dead keys that raw PC key events cannot express.
   Future<void> pasteToFocusedWindow() async {
     final window = focusedWindow;
-    final device = selected;
+    final device = _deviceById(window?.deviceId);
     if (window == null || device == null) {
       statusMessage = 'Focus an app window first, then paste.';
       notifyListeners();
@@ -776,12 +1084,30 @@ class DexController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    await sendCompanionMessage({'type': 'clipboard.set', 'text': text});
     final displayId = window.virtualDisplayId;
     if (displayId == null) {
       statusMessage = 'Window display not ready yet — paste again in a moment.';
       notifyListeners();
       return;
+    }
+    final nonce = 'paste-${DateTime.now().microsecondsSinceEpoch}';
+    final ackCompleter = Completer<bool>();
+    _pendingClipboardAcks[nonce] = ackCompleter;
+    try {
+      final sent = await sendCompanionMessage({'type': 'clipboard.set', 'text': text, 'nonce': nonce});
+      if (!sent) {
+        statusMessage = 'Companion offline — cannot set device clipboard.';
+        notifyListeners();
+        return;
+      }
+      final acked = await ackCompleter.future.timeout(const Duration(milliseconds: 600), onTimeout: () => true);
+      if (!acked) {
+        statusMessage = 'Device clipboard update failed.';
+        notifyListeners();
+        return;
+      }
+    } finally {
+      _pendingClipboardAcks.remove(nonce);
     }
     await _guard(() async {
       // KEYCODE_PASTE (279), not a Ctrl+V chord: Compose text fields ignore
@@ -810,14 +1136,25 @@ class DexController extends ChangeNotifier {
       }
       final component = await _resolveMainActivity(device.id, pkg);
       if (component == null) {
-        _scrcpy?.appendExternalLog('deferred start: no main activity resolved for $pkg');
+        // No explicit component resolved (some launcher apps only expose a
+        // leanback/alias activity, or the resolve output did not match).
+        // Fall back to a package-scoped implicit intent: Android resolves
+        // the launcher activity itself - no bare MAIN/LAUNCHER, so the
+        // cross-app disambiguation dialog can never appear.
+        _scrcpy?.appendExternalLog('deferred start: no component for $pkg; using package-scoped intent');
+        final out = await adb.shell(
+          device.id,
+          'am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $pkg',
+        );
+        _scrcpy?.appendExternalLog('am start -p $pkg => ${out.trim()}');
+        unawaited(probePortraitLockedAfterStart(window));
         return;
       }
-      await adb.shell(
+      final out = await adb.shell(
         device.id,
         'am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n $component',
       );
-      _scrcpy?.appendExternalLog('deferred start: $component on display $displayId');
+      _scrcpy?.appendExternalLog('am start -n $component => ${out.trim()}');
       unawaited(probePortraitLockedAfterStart(window));
     } catch (e) {
       _scrcpy?.appendExternalLog('deferred start FAILED for $pkg: $e');
@@ -825,16 +1162,46 @@ class DexController extends ChangeNotifier {
   }
 
   Future<String?> _resolveMainActivity(String deviceId, String pkg) async {
-    final out = await adb.shell(
-      deviceId,
-      'cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg',
-    );
-    String? found;
-    for (final line in const LineSplitter().convert(out)) {
-      final t = line.trim();
-      if (RegExp(r'^[\w.]+/[\w.]+$').hasMatch(t)) found = t;
+    // `cmd package query-activities` lists every LAUNCHER component. For
+    // apps with several equal-priority launcher activities
+    // (seasonal/variant entries), `resolve-activity` answers with the
+    // ResolverActivity placeholder (match=0x0) - which is not launchable -
+    // so we take the first query match instead, mirroring how PackageManager
+    // picks one deterministically. Component must belong to the package.
+    try {
+      final out = await adb.shell(
+        deviceId,
+        'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER',
+      );
+      final line = RegExp(r'^' + RegExp.escape(pkg) + r'/[A-Za-z0-9_.$]+$', multiLine: true);
+      for (final raw in const LineSplitter().convert(out)) {
+        final m = line.firstMatch(raw.trim());
+        if (m != null) {
+          final component = m.group(0)!;
+          _scrcpy?.appendExternalLog('resolved $pkg -> $component');
+          return component;
+        }
+      }
+      _scrcpy?.appendExternalLog('query-activities: no launcher component for $pkg');
+      return null;
+    } catch (e) {
+      _scrcpy?.appendExternalLog('query-activities failed for $pkg: $e');
     }
-    return found;
+    try {
+      final out = await adb.shell(
+        deviceId,
+        'cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg',
+      );
+      _scrcpy?.appendExternalLog('resolve-activity $pkg => ${out.replaceAll('\n', ' | ').trim()}');
+      for (final line in const LineSplitter().convert(out)) {
+        final t = line.trim();
+        if (RegExp(r'^[A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+$').hasMatch(t) &&
+            !t.startsWith('android/com.android.internal.app.ResolverActivity')) {
+          return t;
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<void> syncVirtualDisplayForWindow(RunningWindow window, {int? width, int? height}) async {
@@ -858,20 +1225,25 @@ class DexController extends ChangeNotifier {
     }
   }
 
-  /// Applies the current [effectiveDisplayDensity] immediately to all open
-  /// virtual displays that have reported a display id.
-  /// Auto density: keep ~1280 logical px wide as cards resize. Applied live
-  /// via `wm density` on resize commit only (never per drag frame), with
-  /// 4-dpi hysteresis. No-op unless Settings density is Auto.
-  Future<void> applyAutoDensity(RunningWindow window, int widthPx) async {
+  /// Auto density: matches the host Windows monitor's `devicePixelRatio`
+  /// (`160 * hostDpr * androidScaleFactor`) so Android dp == Windows logical px
+  /// on every monitor. Applied live via `wm density` on resize/DPI commits,
+  /// with coalesced retry when rate-limited.
+  Future<void> applyAutoDensity(
+    RunningWindow window,
+    int widthPx, {
+    double? hostDpr,
+    bool force = false,
+  }) async {
     final s = DesktopSettingsService.instance;
-    if (s.displayDensity != DesktopSettingsService.densityAuto) return;
-    final device = _deviceById(window.deviceId)?.device ?? selected?.device;
+    final dpr = hostDpr ?? this.hostDpr;
+    final isPortraitTexture = window.portraitLocked && window.streamClient != null;
+    if (s.displayDensity != DesktopSettingsService.densityAuto && !isPortraitTexture && !force) return;
+    final deviceModel = _deviceById(window.deviceId);
+    final device = deviceModel?.device ?? selected?.device;
     if (device == null || widthPx <= 0) return;
     int? displayId = window.virtualDisplayId;
     if (displayId == null) {
-      // Display-created log line missed (race): resolve from dumpsys
-      // instead of silently never applying density for this window.
       final ids = await _displayPolicy?.findScrcpyDisplayIds(device.id) ?? const [];
       if (ids.isNotEmpty) {
         displayId = ids.last;
@@ -879,28 +1251,68 @@ class DexController extends ChangeNotifier {
       }
     }
     if (displayId == null) return;
-    final density = autoFitDensity(widthPx);
+    final density = targetDensityForWindow(window, widthPx: widthPx, hostDpr: dpr);
     final applied = window.appliedDensity;
-    if (applied != null && (density - applied).abs() < 4) return;
+    if (applied == density) return;
+    // When the server supports atomic TYPE_RESIZE_DISPLAY_DPI (23), the
+    // resizeDisplay() call already updated width, height, and dpi in one
+    // DisplayManager transaction — record appliedDensity and skip `wm density`.
+    if (window.streamClient?.supportsAtomicResizeDpi == true) {
+      window.appliedDensity = density;
+      window.densityAppliedAt = DateTime.now();
+      return;
+    }
+    if (!force && applied != null && (density - applied).abs() < 12) return;
+    final last = window.densityAppliedAt;
+    if (!force && last != null && DateTime.now().difference(last) < const Duration(milliseconds: 1200)) {
+      _scheduleDensityRetry(window, widthPx);
+      return;
+    }
     window.appliedDensity = density;
+    window.densityAppliedAt = DateTime.now();
     try {
       await adb.shellOrRoot(device.id, 'wm density $density -d $displayId');
-      _scrcpy?.appendExternalLog('auto-density ${density}dpi @${widthPx}px -> display $displayId');
+      _scrcpy?.appendExternalLog('auto-density ${density}dpi (dpr=${dpr.toStringAsFixed(2)}) @${widthPx}px -> display $displayId');
     } catch (e) {
       _scrcpy?.appendExternalLog('auto-density FAILED for display $displayId: $e');
     }
   }
 
+  /// Re-runs [applyAutoDensity] once the rate-limit window has passed.
+  void _scheduleDensityRetry(RunningWindow window, int widthPx) {
+    _densityRetryTimers.remove(window.id)?.cancel();
+    _densityRetryTimers[window.id] = Timer(const Duration(milliseconds: 1300), () {
+      _densityRetryTimers.remove(window.id);
+      if (window.exitCode != null) return;
+      unawaited(applyAutoDensity(window, widthPx));
+    });
+  }
+
+  void _cancelDensityRetry(String windowId) {
+    _densityRetryTimers.remove(windowId)?.cancel();
+  }
+
   Future<void> applyDensityToOpenWindows() async {
-    final device = selected?.device;
-    if (device == null) return;
-    final density = effectiveDisplayDensity;
     for (final window in openWindows) {
+      final device = _deviceById(window.deviceId)?.device ?? selected?.device;
       final displayId = window.virtualDisplayId;
-      if (displayId == null) continue;
+      if (device == null || displayId == null) continue;
+      final sc = window.streamClient;
+      final density = targetDensityForWindow(
+        window,
+        widthPx: sc?.frameWidth ?? DesktopSettingsService.instance.displayWidth,
+      );
+      if (window.appliedDensity == density) continue;
+      if (sc != null && sc.supportsAtomicResizeDpi && sc.frameWidth >= 2 && sc.frameHeight >= 2) {
+        sc.resizeDisplay(sc.frameWidth, sc.frameHeight, density: density);
+        window.appliedDensity = density;
+        window.densityAppliedAt = DateTime.now();
+        continue;
+      }
       try {
         await adb.shellOrRoot(device.id, 'wm density $density -d $displayId');
         window.appliedDensity = density;
+        window.densityAppliedAt = DateTime.now();
       } catch (e) {
         _scrcpy?.appendExternalLog('windowing: FAILED `wm density $density -d $displayId`: $e');
       }
@@ -992,9 +1404,28 @@ class DexController extends ChangeNotifier {
     companion.clearNotifications();
     // Also clear on the device (NotificationListenerService.cancelAllNotifications).
     unawaited(sendCompanionMessage({'type': 'notification.clear_all'}));
+    notifyListeners();
   }
 
-  void dismissNotification(String key) => companion.dismissNotification(key);
+  void dismissNotification(String key) {
+    companion.dismissNotification(key);
+    if (key.isNotEmpty) {
+      unawaited(sendCompanionMessage({'type': 'notification.cancel', 'key': key}));
+    }
+    notifyListeners();
+  }
+
+  Future<void> rotateCompanionAuthToken() async {
+    final nextToken = generateAuthToken();
+    await DesktopSettingsService.instance.update(authToken: nextToken);
+    await _companionLink.restart();
+    final device = selected?.device;
+    if (device != null) {
+      await _startCompanionOnDevice(device.id);
+    }
+    statusMessage = 'Companion auth token rotated.';
+    notifyListeners();
+  }
 
   /// Reply to a notification through the companion (RemoteInput).
   Future<bool> replyToNotification(String key, String text) {
@@ -1094,6 +1525,13 @@ class DexController extends ChangeNotifier {
       if (list is List) {
         AppIconService.instance.saveCatalog(list);
       }
+    } else if (type == 'clipboard.ack') {
+      final nonce = message['nonce']?.toString() ?? '';
+      final ok = message['ok'] != false;
+      final completer = _pendingClipboardAcks.remove(nonce);
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(ok);
+      }
     }
     notifyListeners();
   }
@@ -1102,11 +1540,6 @@ class DexController extends ChangeNotifier {
     if (value) {
       statusMessage = 'Companion connected.';
       sendCompanionMessage(hostHelloFrame());
-      sendCompanionMessage({
-        'type': 'apps.request_catalog',
-        'known_icon_packages': AppIconService.instance.packagesWithIcons,
-        'known_icon_hashes': AppIconService.instance.iconHashes,
-      });
     } else {
       statusMessage = 'Companion disconnected.';
       if (selected != null) {
@@ -1115,6 +1548,8 @@ class DexController extends ChangeNotifier {
     }
     notifyListeners();
   }
+
+  static String _shellQuote(String value) => "'${value.replaceAll("'", "'\\''")}'";
 
   Future<void> _startCompanionOnDevice(String deviceId) async {
     // Never swallow silently: a failed start must be diagnosable from the
@@ -1125,10 +1560,11 @@ class DexController extends ChangeNotifier {
     // AND root is present AND `useRootFallback` is on. Without root the
     // unprivileged attempt + log still happens; nothing here REQUIRES root.
     // Deliver the auth token as an intent extra so the companion persists
-    // it and presents it in companion.hello (see CompanionServer). Hex
-    // tokens need no shell quoting.
-    final token = DesktopSettingsService.instance.companionAuthToken.trim();
-    final tokenExtra = token.isEmpty ? '' : ' --es auth_token $token';
+    // it and presents it in companion.hello (see CompanionServer).
+    final token = DesktopSettingsService.instance.companionAuthToken
+        .replaceAll(RegExp(r'[\r\n\x00]'), '')
+        .trim();
+    final tokenExtra = token.isEmpty ? '' : ' --es auth_token ${_shellQuote(token)}';
     try {
       final out = await adb.shellOrRoot(deviceId, 'am start-foreground-service -n com.androidex.companion/.DexConnectionService$tokenExtra');
       _scrcpy?.appendExternalLog('companion start-foreground-service: ${out.trim()}');
@@ -1150,27 +1586,32 @@ class DexController extends ChangeNotifier {
   void _saveSession() {
     try {
       final packages = <String>[];
+      final byDevice = <String, List<String>>{};
       for (final w in scrcpy.windows) {
         final pkg = w.package;
-        if (pkg != null && pkg.isNotEmpty && !packages.contains(pkg)) {
-          packages.add(pkg);
-        }
+        if (pkg == null || pkg.isEmpty) continue;
+        if (!packages.contains(pkg)) packages.add(pkg);
+        (byDevice[w.deviceId] ??= []).add(pkg);
       }
-      _sessionFile().writeAsStringSync(jsonEncode({'packages': packages, 'savedAt': DateTime.now().toIso8601String()}));
+      final encoded = jsonEncode({
+        'packages': packages,
+        'byDevice': byDevice,
+        'savedAt': DateTime.now().toIso8601String(),
+      });
+      _sessionFile().writeAsStringSync(encoded);
     } catch (_) {}
   }
 
   Future<void> restorePreviousSession() async {
     final device = selected;
     if (device == null) return;
-    List<String> packages = const [];
+    var packages = const <String>[];
     try {
       final file = _sessionFile();
       if (!await file.exists()) return;
-      final decoded = jsonDecode(await file.readAsString());
-      if (decoded is Map && decoded['packages'] is List) {
-        packages = (decoded['packages'] as List).whereType<String>().where((p) => p.isNotEmpty).toList();
-      }
+      final snap = decodeSession(await file.readAsString());
+      // Prefer this device's own list; fall back to the legacy flat list.
+      packages = snap.byDevice[device.device.id] ?? snap.packages;
     } catch (_) {
       return;
     }
@@ -1208,6 +1649,8 @@ class DexController extends ChangeNotifier {
   Future<void> shutdown() async {
     if (_shutdownStarted) return;
     _shutdownStarted = true;
+    for (final t in _densityRetryTimers.values) { t.cancel(); }
+    _densityRetryTimers.clear();
     _devicePollTimer?.cancel();
     _devicePollTimer = null;
     DesktopSettingsService.instance.removeListener(_syncRootFallback);
@@ -1221,7 +1664,7 @@ class DexController extends ChangeNotifier {
     } catch (_) {}
     if (adbClient != null && deviceId != null) {
       try {
-        await _displayPolicy?.restoreAfterUncleanShutdown(deviceId);
+        await _displayPolicy?.restoreIfDirty(deviceId);
       } catch (_) {}
     }
     _companionLink.dispose();
@@ -1247,3 +1690,4 @@ class DexController extends ChangeNotifier {
     }
   }
 }
+

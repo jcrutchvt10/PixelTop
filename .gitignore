@@ -26,6 +26,7 @@ build/
 /dist/
 /logs/
 /.zwork/
+/.opencode/
 
 # --- local secrets and machine paths -----------------------------------
 companion/signing.properties
@@ -44,6 +45,7 @@ host/windows/runner/Profile/
 # --- ad-hoc screenshots and captures at the repository root -----------
 /*.png
 /*.jpg
+/capture.ps1
 
 # --- OS noise ----------------------------------------------------------
 Thumbs.db

@@ -8,25 +8,119 @@ import '../src/desktop_settings_service.dart';
 import '../src/stream/scrcpy_stream_client.dart';
 
 /// The printable text a key event should type into the Android app, or
-/// null when the event is not a single printable character. Prefers the
-/// event's composed [character] (modifier-aware: Shift+8 -> '*'); falls
+/// null when the event is not a single printable Unicode scalar. Prefers
+/// the event's composed [character] (modifier-aware: Shift+8 -> '*'); falls
 /// back to the unshifted [keyLabel] only when no character was composed.
-/// Multi-character compositions (dead keys/IME) return null.
+/// Multi-character compositions (dead keys/IME) return null, while non-BMP
+/// surrogate pairs (emoji) are treated as a single Unicode rune.
 String? printableTextForKey({required String? character, required String keyLabel}) {
   if (character != null && character.isNotEmpty) {
-    return character.length == 1 ? character : null;
+    return character.runes.length == 1 ? character : null;
   }
-  return keyLabel.length == 1 ? keyLabel : null;
+  return keyLabel.runes.length == 1 ? keyLabel : null;
+}
+
+/// Maps a Flutter [LogicalKeyboardKey] to an Android `KeyEvent` keycode for
+/// non-printable navigation keys and modifier shortcuts (Ctrl+C/V/A/X/Z, etc.).
+int? androidKeycodeForLogicalKey(LogicalKeyboardKey key) {
+  return switch (key) {
+    LogicalKeyboardKey.enter => 66, // KEYCODE_ENTER
+    LogicalKeyboardKey.numpadEnter => 104, // KEYCODE_NUMPAD_ENTER
+    LogicalKeyboardKey.backspace => 67, // KEYCODE_DEL
+    LogicalKeyboardKey.tab => 61, // KEYCODE_TAB
+    LogicalKeyboardKey.escape => 111, // KEYCODE_ESCAPE
+    LogicalKeyboardKey.arrowLeft => 21,
+    LogicalKeyboardKey.arrowRight => 22,
+    LogicalKeyboardKey.arrowUp => 19,
+    LogicalKeyboardKey.arrowDown => 20,
+    LogicalKeyboardKey.home => 122, // KEYCODE_MOVE_HOME
+    LogicalKeyboardKey.end => 123, // KEYCODE_MOVE_END
+    LogicalKeyboardKey.delete => 112, // KEYCODE_FORWARD_DEL
+    LogicalKeyboardKey.insert => 124, // KEYCODE_INSERT
+    LogicalKeyboardKey.space => 62, // KEYCODE_SPACE
+    LogicalKeyboardKey.pageUp => 92, // KEYCODE_PAGE_UP
+    LogicalKeyboardKey.pageDown => 93, // KEYCODE_PAGE_DOWN
+    LogicalKeyboardKey.digit0 => 7,
+    LogicalKeyboardKey.digit1 => 8,
+    LogicalKeyboardKey.digit2 => 9,
+    LogicalKeyboardKey.digit3 => 10,
+    LogicalKeyboardKey.digit4 => 11,
+    LogicalKeyboardKey.digit5 => 12,
+    LogicalKeyboardKey.digit6 => 13,
+    LogicalKeyboardKey.digit7 => 14,
+    LogicalKeyboardKey.digit8 => 15,
+    LogicalKeyboardKey.digit9 => 16,
+    LogicalKeyboardKey.keyA => 29,
+    LogicalKeyboardKey.keyB => 30,
+    LogicalKeyboardKey.keyC => 31,
+    LogicalKeyboardKey.keyD => 32,
+    LogicalKeyboardKey.keyE => 33,
+    LogicalKeyboardKey.keyF => 34,
+    LogicalKeyboardKey.keyG => 35,
+    LogicalKeyboardKey.keyH => 36,
+    LogicalKeyboardKey.keyI => 37,
+    LogicalKeyboardKey.keyJ => 38,
+    LogicalKeyboardKey.keyK => 39,
+    LogicalKeyboardKey.keyL => 40,
+    LogicalKeyboardKey.keyM => 41,
+    LogicalKeyboardKey.keyN => 42,
+    LogicalKeyboardKey.keyO => 43,
+    LogicalKeyboardKey.keyP => 44,
+    LogicalKeyboardKey.keyQ => 45,
+    LogicalKeyboardKey.keyR => 46,
+    LogicalKeyboardKey.keyS => 47,
+    LogicalKeyboardKey.keyT => 48,
+    LogicalKeyboardKey.keyU => 49,
+    LogicalKeyboardKey.keyV => 50,
+    LogicalKeyboardKey.keyW => 51,
+    LogicalKeyboardKey.keyX => 52,
+    LogicalKeyboardKey.keyY => 53,
+    LogicalKeyboardKey.keyZ => 54,
+    LogicalKeyboardKey.comma => 55,
+    LogicalKeyboardKey.period => 56,
+    LogicalKeyboardKey.backquote => 68,
+    LogicalKeyboardKey.minus => 69,
+    LogicalKeyboardKey.equal => 70,
+    LogicalKeyboardKey.bracketLeft => 71,
+    LogicalKeyboardKey.bracketRight => 72,
+    LogicalKeyboardKey.backslash => 73,
+    LogicalKeyboardKey.semicolon => 74,
+    LogicalKeyboardKey.quote => 75,
+    LogicalKeyboardKey.slash => 76,
+    LogicalKeyboardKey.f1 => 131,
+    LogicalKeyboardKey.f2 => 132,
+    LogicalKeyboardKey.f3 => 133,
+    LogicalKeyboardKey.f4 => 134,
+    LogicalKeyboardKey.f5 => 135,
+    LogicalKeyboardKey.f6 => 136,
+    LogicalKeyboardKey.f7 => 137,
+    LogicalKeyboardKey.f8 => 138,
+    LogicalKeyboardKey.f9 => 139,
+    LogicalKeyboardKey.f10 => 140,
+    LogicalKeyboardKey.f11 => 141,
+    LogicalKeyboardKey.f12 => 142,
+    _ => null,
+  };
 }
 
 /// Phase-3 texture-mode window content: a Flutter [Texture] fed by an
 /// in-process scrcpy stream client, with touch/scroll/keyboard injection
 /// over the scrcpy control socket (display-targeted).
 class TextureWindowContent extends StatefulWidget {
-  const TextureWindowContent({super.key, required this.client, required this.textureId});
+  const TextureWindowContent({
+    super.key,
+    required this.client,
+    required this.textureId,
+    this.onPaste,
+    this.onCopy,
+    this.onCloseWindow,
+  });
 
   final ScrcpyStreamClient client;
   final int textureId;
+  final VoidCallback? onPaste;
+  final VoidCallback? onCopy;
+  final VoidCallback? onCloseWindow;
 
   @override
   State<TextureWindowContent> createState() => _TextureWindowContentState();
@@ -34,7 +128,7 @@ class TextureWindowContent extends StatefulWidget {
 
 class _TextureWindowContentState extends State<TextureWindowContent> {
   final FocusNode _focusNode = FocusNode();
-  final Set<int> _downPointers = {};
+  final Map<int, int> _downPointerButtons = {};
   int _keyRepeat = 0;
 
   // Wheel smoothing: deltas accumulate here and drain as small scroll
@@ -63,32 +157,34 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
     return meta;
   }
 
-  /// Android keycode for non-printable keys; null = let Flutter handle it.
-  int? _androidKeycode(LogicalKeyboardKey key) {
-    return switch (key) {
-      LogicalKeyboardKey.enter => 66, // KEYCODE_ENTER
-      LogicalKeyboardKey.numpadEnter => 104, // KEYCODE_NUMPAD_ENTER
-      LogicalKeyboardKey.backspace => 67, // KEYCODE_DEL
-      LogicalKeyboardKey.tab => 61, // KEYCODE_TAB
-      LogicalKeyboardKey.escape => 111, // KEYCODE_ESCAPE
-      LogicalKeyboardKey.arrowLeft => 21,
-      LogicalKeyboardKey.arrowRight => 22,
-      LogicalKeyboardKey.arrowUp => 19,
-      LogicalKeyboardKey.arrowDown => 20,
-      LogicalKeyboardKey.home => 122, // KEYCODE_MOVE_HOME
-      LogicalKeyboardKey.end => 123, // KEYCODE_MOVE_END
-      LogicalKeyboardKey.delete => 112, // KEYCODE_FORWARD_DEL
-      LogicalKeyboardKey.insert => 124, // KEYCODE_INSERT
-      LogicalKeyboardKey.space => 62, // KEYCODE_SPACE
-      LogicalKeyboardKey.pageUp => 92, // KEYCODE_PAGE_UP
-      LogicalKeyboardKey.pageDown => 93, // KEYCODE_PAGE_DOWN
-      _ => null,
-    };
-  }
-
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     final kb = HardwareKeyboard.instance;
     final isRepeat = event is KeyRepeatEvent;
+    final ctrl = kb.isControlPressed;
+    final shift = kb.isShiftPressed;
+    final alt = kb.isAltPressed;
+    final metaDown = kb.isMetaPressed;
+
+    if (event is KeyDownEvent && ctrl && !alt && !metaDown) {
+      if (shift && event.logicalKey == LogicalKeyboardKey.keyV && widget.onPaste != null) {
+        widget.onPaste!.call();
+        return KeyEventResult.handled;
+      }
+      if (shift && event.logicalKey == LogicalKeyboardKey.keyC && widget.onCopy != null) {
+        widget.onCopy!.call();
+        return KeyEventResult.handled;
+      }
+      if (!shift && event.logicalKey == LogicalKeyboardKey.keyQ && widget.onCloseWindow != null) {
+        widget.onCloseWindow!.call();
+        return KeyEventResult.handled;
+      }
+      if (!shift && event.logicalKey == LogicalKeyboardKey.backspace) {
+        _client.injectKeycode(action: kActionDown, keycode: 4); // KEYCODE_BACK
+        _client.injectKeycode(action: kActionUp, keycode: 4);
+        return KeyEventResult.handled;
+      }
+    }
+
     // Printable characters go as text so shifted punctuation and unicode
     // are correct on the device (device-side injectChar handles '*').
     // Use event.character, NOT keyLabel: keyLabel is the unshifted legend
@@ -100,13 +196,13 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
       _ => null,
     };
     final text = printableTextForKey(character: character, keyLabel: event.logicalKey.keyLabel);
-    if (text != null && !kb.isControlPressed && !kb.isAltPressed && !kb.isMetaPressed) {
+    if (text != null && !ctrl && !alt && !metaDown) {
       if (event is KeyDownEvent || isRepeat) {
         _client.injectText(text);
       }
       return KeyEventResult.handled;
     }
-    final code = _androidKeycode(event.logicalKey);
+    final code = androidKeycodeForLogicalKey(event.logicalKey);
     if (code == null) return KeyEventResult.ignored;
     final meta = _metaFromKeyboard();
     if (isRepeat) {
@@ -164,24 +260,73 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
           behavior: HitTestBehavior.opaque,
           onPointerDown: (e) {
             _focusNode.requestFocus();
-            _downPointers.add(e.pointer);
+            // Mouse side Back button (XBUTTON1) -> Android Back.
+            if ((e.buttons & kBackMouseButton) != 0) {
+              _client.injectKeycode(action: kActionDown, keycode: 4); // KEYCODE_BACK
+              _client.injectKeycode(action: kActionUp, keycode: 4);
+              return;
+            }
+            if ((e.buttons & kMiddleMouseButton) != 0) {
+              _client.injectKeycode(action: kActionDown, keycode: 3); // KEYCODE_HOME
+              _client.injectKeycode(action: kActionUp, keycode: 3);
+              return;
+            }
+            // Right-click forwards as Android secondary mouse button
+            // (AMOTION_EVENT_BUTTON_SECONDARY = 2) for native context menus.
+            final isSecondary = (e.buttons & kSecondaryMouseButton) != 0;
+            final androidBtn = isSecondary ? 2 : 1;
+            _downPointerButtons[e.pointer] = androidBtn;
             final p = _toVideo(e.localPosition, size);
-            _client.injectTouch(action: kActionDown, pointerId: 1000 + e.pointer, x: p.x, y: p.y, pressure: 1.0);
+            _client.injectTouch(
+              action: kActionDown,
+              pointerId: isSecondary ? -1 : (1000 + e.pointer),
+              x: p.x,
+              y: p.y,
+              pressure: 1.0,
+              actionButton: androidBtn,
+              buttons: androidBtn,
+            );
           },
           onPointerMove: (e) {
-            if (!_downPointers.contains(e.pointer)) return;
+            final androidBtn = _downPointerButtons[e.pointer];
+            if (androidBtn == null) return;
             final p = _toVideo(e.localPosition, size);
-            _client.injectTouch(action: kActionMove, pointerId: 1000 + e.pointer, x: p.x, y: p.y, pressure: 1.0);
+            _client.injectTouch(
+              action: kActionMove,
+              pointerId: androidBtn == 2 ? -1 : (1000 + e.pointer),
+              x: p.x,
+              y: p.y,
+              pressure: 1.0,
+              buttons: androidBtn,
+            );
           },
           onPointerUp: (e) {
-            _downPointers.remove(e.pointer);
+            final androidBtn = _downPointerButtons.remove(e.pointer);
+            if (androidBtn == null) return;
             final p = _toVideo(e.localPosition, size);
-            _client.injectTouch(action: kActionUp, pointerId: 1000 + e.pointer, x: p.x, y: p.y, pressure: 0.0);
+            _client.injectTouch(
+              action: kActionUp,
+              pointerId: androidBtn == 2 ? -1 : (1000 + e.pointer),
+              x: p.x,
+              y: p.y,
+              pressure: 0.0,
+              actionButton: androidBtn,
+              buttons: 0,
+            );
           },
           onPointerCancel: (e) {
-            _downPointers.remove(e.pointer);
+            final androidBtn = _downPointerButtons.remove(e.pointer);
+            if (androidBtn == null) return;
             final p = _toVideo(e.localPosition, size);
-            _client.injectTouch(action: kActionUp, pointerId: 1000 + e.pointer, x: p.x, y: p.y, pressure: 0.0);
+            _client.injectTouch(
+              action: kActionUp,
+              pointerId: androidBtn == 2 ? -1 : (1000 + e.pointer),
+              x: p.x,
+              y: p.y,
+              pressure: 0.0,
+              actionButton: androidBtn,
+              buttons: 0,
+            );
           },
           onPointerSignal: (e) {
             if (e is PointerScrollEvent) {

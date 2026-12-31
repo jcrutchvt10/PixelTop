@@ -1,6 +1,9 @@
 import 'dart:ffi';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+
+import 'win32_window_service.dart';
 
 /// Native Windows "Open file" dialog through comdlg32, so settings can offer a
 /// real file picker without adding a plugin dependency.
@@ -16,6 +19,23 @@ class Win32FileDialog {
   static const _ofnExplorer = 0x00080000;
   static const _ofnNoChangeDir = 0x00000008;
   static const _ofnHideReadOnly = 0x00000004;
+
+  /// Non-blocking wrapper around [pickImage]: runs GetOpenFileNameW in a
+  /// background isolate while disabling [ownerHwnd] for modal behavior.
+  static Future<String?> pickImageAsync({String? title, int? ownerHwnd}) async {
+    final owner = ownerHwnd ?? 0;
+    if (owner != 0) {
+      Win32WindowService.setWindowEnabled(owner, false);
+    }
+    try {
+      return await Isolate.run(() => pickImage(title: title));
+    } finally {
+      if (owner != 0) {
+        Win32WindowService.setWindowEnabled(owner, true);
+        Win32WindowService.bringWindowToForeground(owner);
+      }
+    }
+  }
 
   /// Returns the chosen absolute path, or null when cancelled/failed.
   static String? pickImage({String? title}) {

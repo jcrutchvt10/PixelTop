@@ -14,7 +14,7 @@ import org.json.JSONObject
 object Protocol {
 
     /** Protocol revision. Integer, bumped on any breaking frame change. */
-    const val VERSION = 1
+    const val VERSION = 2
 
     /**
      * Capabilities advertised in `companion.hello`.
@@ -23,7 +23,7 @@ object Protocol {
      * contract test asserts they are identical.
      */
     val CAPABILITIES: List<String> =
-        listOf("notifications", "volume", "ping", "media", "state")
+        listOf("notifications", "volume", "ping", "media", "state", "shell-rpc", "clipboard")
 
     /**
      * The first frame sent after the socket opens.

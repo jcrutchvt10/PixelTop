@@ -2,8 +2,26 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+/// Command runner seam: the only place AdbClient touches the OS.
+/// Tests inject a fake that answers from a canned capture.
+typedef ShellRunner = Future<AdbCommandResult> Function(
+  List<String> args, {
+  Duration timeout,
+});
+
+class AdbCommandResult {
+  const AdbCommandResult(this.exitCode, this.stdout, this.stderr);
+  final int exitCode;
+  final String stdout;
+  final String stderr;
+}
+
 class AdbClient {
-  AdbClient({this.adbPath});
+  AdbClient({this.adbPath, this.runner});
+
+  /// Process runner seam (tests, fake devices). Null uses the real
+  /// `Process.start` path.
+  ShellRunner? runner;
 
   /// Path to adb.exe. If null, resolution happens in [AdbClient.create].
   String? adbPath;
@@ -14,7 +32,7 @@ class AdbClient {
   /// command as root. Default OFF: staying unprivileged is the safe default.
   bool rootFallback = false;
 
-  bool? _rootProbe;
+  final _rootProbes = <String, bool>{};
 
   /// Decoding for adb output: adb emits UTF-8 regardless of the host codepage.
   static const _utf8 = Utf8Decoder(allowMalformed: true);
@@ -59,7 +77,8 @@ class AdbClient {
 
   static Future<String?> _findOnPath(String exe) async {
     final pathVar = Platform.environment['PATH'] ?? '';
-    for (final dir in pathVar.split(Platform.pathSeparator == ';' ? ';' : ':')) {
+    final sep = Platform.isWindows ? ';' : ':';
+    for (final dir in pathVar.split(sep)) {
       if (dir.isEmpty) continue;
       final candidate = '$dir${Platform.pathSeparator}$exe';
       if (await File(candidate).exists()) return candidate;
@@ -68,6 +87,14 @@ class AdbClient {
   }
 
   Future<String> _run(List<String> args, {Duration timeout = const Duration(seconds: 20)}) async {
+    final injected = runner;
+    if (injected != null) {
+      final r = await injected(args, timeout: timeout);
+      if (r.exitCode != 0) {
+        throw AdbException('adb ${args.join(' ')} failed (${r.exitCode}): ${r.stderr.trim().isEmpty ? r.stdout.trim() : r.stderr.trim()}');
+      }
+      return r.stdout;
+    }
     final exe = adbPath;
     if (exe == null) {
       throw StateError('adb not found. Set ANDROIDDEX_ADB or use the engine folder from dist/.');
@@ -132,21 +159,43 @@ class AdbClient {
       ..sort();
   }
 
+  /// Package names that own at least one LAUNCHER activity, from
+  /// `cmd package query-activities`. The drawer filters to this set so
+  /// non-launchable packages (libraries, Xposed/LSPosed modules, sticky
+  /// stubs) never appear as dead tiles that can only spin and fail.
+  /// Throws on failure - callers fall back to the unfiltered list.
+  Future<Set<String>> listLaunchablePackages(String deviceId) async {
+    final out = await _run(
+      ['-s', deviceId, 'shell', 'cmd', 'package', 'query-activities', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'],
+      timeout: const Duration(seconds: 30),
+    );
+    final launchable = <String>{};
+    final component = RegExp(r'^([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+$');
+    for (final raw in const LineSplitter().convert(out)) {
+      final m = component.firstMatch(raw.trim());
+      if (m != null) launchable.add(m.group(1)!);
+    }
+    return launchable;
+  }
+
   Future<String> shell(String deviceId, String command, {Duration timeout = const Duration(seconds: 30)}) {
     return _run(['-s', deviceId, 'shell', command], timeout: timeout);
   }
 
-  /// True when `adb shell su -c id` yields uid=0. Probed once, cached.
+  /// True when `adb shell su -c id` yields uid=0. Probed once per device, cached.
   /// Times out / fails closed (no root) rather than throwing.
   Future<bool> probeRoot(String deviceId) async {
-    if (_rootProbe != null) return _rootProbe!;
+    final cached = _rootProbes[deviceId];
+    if (cached != null) return cached;
+    var hasRoot = false;
     try {
       final out = await _run(['-s', deviceId, 'shell', 'su', '-c', 'id'], timeout: const Duration(seconds: 5));
-      _rootProbe = out.contains('uid=0');
+      hasRoot = out.contains('uid=0');
     } catch (_) {
-      _rootProbe = false;
+      hasRoot = false;
     }
-    return _rootProbe!;
+    _rootProbes[deviceId] = hasRoot;
+    return hasRoot;
   }
 
   /// Run [command] as root via `su -c`. Never the default; see [rootFallback].
@@ -291,7 +340,7 @@ class AdbClient {
           }
         },
         onDone: _scheduleTrackerRestart,
-        onError: (_) => _scheduleTrackerRestart,
+        onError: (_) => _scheduleTrackerRestart(),
       );
       unawaited(process.exitCode.then((_) => _scheduleTrackerRestart()));
     } catch (_) {

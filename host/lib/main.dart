@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'src/desktop_settings_service.dart';
 import 'src/dex_controller.dart';
 import 'src/win32_job.dart';
 import 'src/win32_window_service.dart';
@@ -79,6 +80,20 @@ class AndroidDexApp extends StatelessWidget {
         appBarTheme: const AppBarTheme(centerTitle: false, backgroundColor: Colors.transparent),
       ),
       home: AndroidDesktopScreen(controller: controller),
+      builder: (context, child) {
+        return ListenableBuilder(
+          listenable: DesktopSettingsService.instance,
+          builder: (context, _) {
+            final mq = MediaQuery.of(context);
+            final userScale = DesktopSettingsService.instance.uiScale;
+            final combined = (mq.textScaler.scale(1.0) * userScale).clamp(0.85, 1.5);
+            return MediaQuery(
+              data: mq.copyWith(textScaler: TextScaler.linear(combined)),
+              child: child ?? const SizedBox.shrink(),
+            );
+          },
+        );
+      },
     );
   }
 }

@@ -1,7 +1,7 @@
-From ca3044961edc60c1d6be7bce2a7c9cd2bbe6e69e Mon Sep 17 00:00:00 2001
+From fd5dc70c537307a24422eb8d316e865bbe45772a Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 22:35:28 -0500
-Subject: [PATCH 05/10] androiddex: document rebase onto upstream dev
+Subject: [PATCH 05/11] androiddex: document rebase onto upstream dev
  (d838d9d0)
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 05/10] androiddex: document rebase onto upstream dev
  1 file changed, 22 insertions(+), 10 deletions(-)
 
 diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
-index 3769c48..ba04d5c 100644
+index 3769c48a..ba04d5cd 100644
 --- a/ANDROIDDEX-FORK.md
 +++ b/ANDROIDDEX-FORK.md
 @@ -1,10 +1,18 @@

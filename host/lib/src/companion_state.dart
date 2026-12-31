@@ -12,6 +12,8 @@ class DeviceNotification {
     this.key = '',
     this.appLabel = '',
     this.category = '',
+    this.bigText = '',
+    this.subText = '',
     this.isOngoing = false,
     this.replyable = false,
   });
@@ -27,6 +29,8 @@ class DeviceNotification {
   final String key;
   final String appLabel;
   final String category;
+  final String bigText;
+  final String subText;
   final bool isOngoing;
 
   /// The notification carries a free-form RemoteInput action (Messaging-style
@@ -102,11 +106,21 @@ class MediaSessionState {
     );
   }
 
+  static final _artworkCache = <String, Uint8List>{};
+  static const _maxCachedArtworks = 16;
+
   Uint8List? get artworkBytes {
     final artwork = artworkBase64;
     if (artwork == null || artwork.isEmpty) return null;
+    final cached = _artworkCache[artwork];
+    if (cached != null) return cached;
     try {
-      return base64Decode(artwork);
+      final decoded = base64Decode(artwork);
+      if (_artworkCache.length >= _maxCachedArtworks) {
+        _artworkCache.remove(_artworkCache.keys.first);
+      }
+      _artworkCache[artwork] = decoded;
+      return decoded;
     } catch (_) {
       return null;
     }
@@ -127,8 +141,14 @@ class CompanionState extends ChangeNotifier {
   bool connected = false;
   String deviceModel = '';
   int androidSdk = 0;
+  int protocolVersion = 0;
   List<String> capabilities = const [];
   DateTime? lastHello;
+
+  /// True when the connected companion advertised [capability] in its hello
+  /// frame. Unknown capabilities are always false (forward-compatible).
+  bool supports(String capability) => capabilities.contains(capability);
+
 
   int batteryPercentage = -1;
   bool batteryCharging = false;
@@ -182,7 +202,7 @@ class CompanionState extends ChangeNotifier {
   int get notificationCount => notifications.length;
 
   void updateFromMessage(Map<String, dynamic> message) {
-    switch (message['type'] as String? ?? '') {
+    switch (_stringValue(message, 'type')) {
       case 'companion.hello':
         _applyHello(message);
         break;
@@ -272,8 +292,11 @@ class CompanionState extends ChangeNotifier {
     lastHello = DateTime.now();
     deviceModel = _stringValue(message, 'device', 'Unknown device');
     androidSdk = _intValue(message, 'android');
-    capabilities = (message['capabilities'] as List<dynamic>? ?? const [])
-        .map((value) => value.toString())
+    protocolVersion = _intValue(message, 'version');
+    final caps = message['capabilities'];
+    capabilities = (caps is List ? caps : const <dynamic>[])
+        .map((value) => value?.toString() ?? '')
+        .where((s) => s.isNotEmpty)
         .toList(growable: false);
     notifyListeners();
   }
@@ -369,6 +392,8 @@ class CompanionState extends ChangeNotifier {
       key: key,
       appLabel: _stringValue(message, 'app_label'),
       category: _stringValue(message, 'category'),
+      bigText: _stringValue(message, 'big_text'),
+      subText: _stringValue(message, 'sub_text'),
       isOngoing: _boolValue(message, 'is_ongoing'),
       replyable: _boolValue(message, 'replyable'),
     );

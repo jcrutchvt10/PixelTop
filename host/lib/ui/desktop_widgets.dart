@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' show ImageFilter;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -30,31 +29,34 @@ class FrostedPanel extends StatelessWidget {
     return ListenableBuilder(
       listenable: settings,
       builder: (context, _) {
-        final double opacity = (glassOpacity ?? settings.glassOpacity).clamp(0.0, 1.0).toDouble();
-        final double sigma = (1.0 - opacity) * 22.0 + 2.0;
+        // No BackdropFilter: backdrop sampling returns garbage for rows that
+        // intersect the embedded (native child HWND) app windows, which
+        // smeared panels and wallpaper with horizontal streaks. A translucent
+        // fill reads the same at any time and cannot glitch. The glass
+        // setting still controls fill opacity, with a floor so panels stay
+        // legible without the blur behind them.
+        final double opacity = ((glassOpacity ?? settings.glassOpacity).clamp(0.0, 1.0).toDouble())
+            .clamp(0.82, 1.0);
         return ClipRRect(
           borderRadius: BorderRadius.circular(radius),
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
-            child: Container(
-              padding: padding,
-              decoration: BoxDecoration(
-                color: Color.fromRGBO(17, 27, 40, opacity),
-                borderRadius: BorderRadius.circular(radius),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.10),
-                  width: 1,
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Colors.black45,
-                    blurRadius: 32,
-                    offset: Offset(0, 16),
-                  ),
-                ],
+          child: Container(
+            padding: padding,
+            decoration: BoxDecoration(
+              color: Color.fromRGBO(17, 27, 40, opacity),
+              borderRadius: BorderRadius.circular(radius),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.10),
+                width: 1,
               ),
-              child: child,
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black45,
+                  blurRadius: 32,
+                  offset: Offset(0, 16),
+                ),
+              ],
             ),
+            child: child,
           ),
         );
       },
@@ -504,24 +506,32 @@ class AppDrawer extends StatefulWidget {
 
 class _AppDrawerState extends State<AppDrawer> {
   final _search = TextEditingController();
+  // Explicit controller: with none, the scroll offset persists across opens
+  // via PageStorage and the grid reopens half a row scrolled with its first
+  // row clipped under the search field.
+  final _scroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
     _search.text = widget.controller.query;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) _scroll.jumpTo(0);
+    });
   }
 
   @override
   void dispose() {
     _search.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    final panelWidth = math.min(size.width - 56, 1080.0);
-    final panelHeight = math.min(size.height - 72, 720.0);
+    final screen = MediaQuery.sizeOf(context);
+    final panelWidth = (screen.width * 0.78).clamp(720.0, 1180.0);
+    final panelHeight = (screen.height * 0.84).clamp(560.0, 900.0);
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0.0, end: 1.0),
       duration: const Duration(milliseconds: 180),
@@ -575,9 +585,9 @@ class _AppDrawerState extends State<AppDrawer> {
                             ),
                             suffixIcon:
                                 ValueListenableBuilder<TextEditingValue>(
-                                  valueListenable: _search,
-                                  builder: (context, value, _) =>
-                                      value.text.isEmpty
+                              valueListenable: _search,
+                              builder: (context, value, _) =>
+                                  value.text.isEmpty
                                       ? const SizedBox.shrink()
                                       : IconButton(
                                           icon: const Icon(
@@ -589,7 +599,7 @@ class _AppDrawerState extends State<AppDrawer> {
                                             widget.controller.setQuery('');
                                           },
                                         ),
-                                ),
+                            ),
                             hintText: 'Search installed apps',
                             hintStyle: const TextStyle(color: Colors.white38),
                             filled: true,
@@ -601,35 +611,53 @@ class _AppDrawerState extends State<AppDrawer> {
                           ),
                           style: const TextStyle(color: Colors.white),
                         ),
-                        const SizedBox(height: 16),
+                        const SizedBox(height: 14),
                         Expanded(
-                          child: LayoutBuilder(
-                            builder: (context, constraints) {
-                              final columns = math.max(
-                                4,
-                                math.min(
-                                  9,
-                                  (constraints.maxWidth / 112).floor(),
-                                ),
-                              );
-                              return CustomScrollView(
-                                slivers: [
-                                  _appSection(
-                                    'USER APPS',
-                                    widget.controller.userApps,
-                                    columns,
-                                  ),
-                                  _appSection(
-                                    'SYSTEM APPS',
-                                    widget.controller.systemApps,
-                                    columns,
-                                  ),
-                                  const SliverToBoxAdapter(
-                                    child: SizedBox(height: 24),
-                                  ),
-                                ],
-                              );
-                            },
+                          child: ClipRect(
+                            child: ListenableBuilder(
+                              listenable: DesktopSettingsService.instance,
+                              builder: (context, _) {
+                                return LayoutBuilder(
+                                  builder: (context, constraints) {
+                                    final iconScale = DesktopSettingsService
+                                        .instance.iconScale
+                                        .clamp(0.7, 1.5);
+                                    final cell = 96.0 * iconScale;
+                                    final columns = math.max(
+                                      4,
+                                      math.min(
+                                        10,
+                                        (constraints.maxWidth / cell).floor(),
+                                      ),
+                                    );
+                                    final colWidth = constraints.maxWidth / columns;
+                                    final tileSize = (colWidth - 18)
+                                        .clamp(56.0 * iconScale, 92.0 * iconScale);
+                                    return CustomScrollView(
+                                      controller: _scroll,
+                                      clipBehavior: Clip.hardEdge,
+                                      slivers: [
+                                        _appSection(
+                                          'USER APPS',
+                                          widget.controller.userApps,
+                                          columns,
+                                          tileSize,
+                                        ),
+                                        _appSection(
+                                          'SYSTEM APPS',
+                                          widget.controller.systemApps,
+                                          columns,
+                                          tileSize,
+                                        ),
+                                        const SliverToBoxAdapter(
+                                          child: SizedBox(height: 24),
+                                        ),
+                                      ],
+                                    );
+                                  },
+                                );
+                              },
+                            ),
                           ),
                         ),
                       ],
@@ -644,7 +672,7 @@ class _AppDrawerState extends State<AppDrawer> {
     );
   }
 
-  Widget _appSection(String title, List<AppEntry> apps, int columns) {
+  Widget _appSection(String title, List<AppEntry> apps, int columns, double tileSize) {
     return SliverMainAxisGroup(
       slivers: [
         SliverToBoxAdapter(
@@ -664,13 +692,14 @@ class _AppDrawerState extends State<AppDrawer> {
         SliverGrid(
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: columns,
-            mainAxisExtent: 112,
-            crossAxisSpacing: 12,
+            mainAxisExtent: tileSize + 30,
+            crossAxisSpacing: 6,
             mainAxisSpacing: 6,
           ),
           delegate: SliverChildBuilderDelegate(
             (context, index) => AppIconTile(
               app: apps[index],
+              size: tileSize,
               onLaunch: () => widget.onLaunch(apps[index]),
             ),
             childCount: apps.length,

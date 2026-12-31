@@ -8,9 +8,15 @@
     <string name="action_start_bridge">Start bridge</string>
     <string name="action_stop_bridge">Stop bridge</string>
     <string name="action_grant_notification_access">Grant notification access</string>
+    <string name="action_grant_post_notifications">Allow notification posting</string>
+    <string name="action_grant_usage_access">Grant usage access</string>
+    <string name="action_battery_optimization">Battery optimization</string>
     <string name="action_toggle_auto_start">Toggle auto-start on boot</string>
+    <string name="action_show_token">Show token</string>
+    <string name="action_hide_token">Hide token</string>
+    <string name="action_save_settings">Save connection settings</string>
 
-    <string name="status_line">Connected: %1$s\nNotification access: %2$s\nAuto-start on boot: %3$s\nHost URL: %4$s</string>
+    <string name="status_line">Connected: %1$s\nNotification access: %2$s\nAuto-start on boot: %3$s\nHost URL: %4$s\nPost notifications: %5$s</string>
     <string name="status_yes">yes</string>
     <string name="status_no">no</string>
     <string name="status_granted">granted</string>

@@ -19,8 +19,11 @@ class AppDataPaths {
     return dir;
   }
 
-  static Directory icons() =>
-      Directory('${directory().path}${Platform.pathSeparator}icons');
+  static Directory icons() {
+    final dir = Directory('${directory().path}${Platform.pathSeparator}icons');
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    return dir;
+  }
 
   static File file(String name) =>
       File('${directory().path}${Platform.pathSeparator}$name');
@@ -37,8 +40,11 @@ class AppDataPaths {
   static File iconHashes() => File(
       '${directory().path}${Platform.pathSeparator}app_icon_hashes.json');
 
+  static File appOrientations() => File(
+      '${directory().path}${Platform.pathSeparator}app_orientations.json');
+
   static File iconFile(String package) =>
-      File('${icons().path}${Platform.pathSeparator}$package.png');
+      File('${icons().path}${Platform.pathSeparator}${_safeDeviceId(package)}.png');
 
   static File lastSession() => File(
       '${directory().path}${Platform.pathSeparator}last-session.json');
@@ -50,10 +56,10 @@ class AppDataPaths {
       '${directory().path}${Platform.pathSeparator}diagnostics-$timestamp.txt');
 
   static File windowingSnapshot(String deviceId) => File(
-      '${directory().path}${Platform.pathSeparator}windowing-snapshot-$_safeDeviceId(deviceId).json');
+      '${directory().path}${Platform.pathSeparator}windowing-snapshot-${_safeDeviceId(deviceId)}.json');
 
   static File windowingDirty(String deviceId) => File(
-      '${directory().path}${Platform.pathSeparator}windowing-dirty-$_safeDeviceId(deviceId).flag');
+      '${directory().path}${Platform.pathSeparator}windowing-dirty-${_safeDeviceId(deviceId)}.flag');
 
   static String _safeDeviceId(String deviceId) => deviceId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
 }

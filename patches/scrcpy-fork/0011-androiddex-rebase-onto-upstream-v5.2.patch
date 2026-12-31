@@ -1,0 +1,167 @@
+From 7d416ca3185631917d5ca6572c6705bd1fee6de7 Mon Sep 17 00:00:00 2001
+From: Android Dex <dev@localhost>
+Date: Tue, 29 Dec 2026 15:31:58 -0500
+Subject: [PATCH 11/11] androiddex: rebase onto upstream v5.2
+
+Drops the local PR #7055 backport (absorbed as dfac7773), rebases the
+remaining 10 patches, refreshes fork notes. New upstream capabilities of
+note: --vd-desktop-mode, --vd-name, SDL 3.4.22, FFmpeg 9.1.
+---
+ ANDROIDDEX-FORK.md | 114 ++++++++++++++++++++++++++-------------------
+ 1 file changed, 65 insertions(+), 49 deletions(-)
+
+diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
+index 63835bfe..d6eddedf 100644
+--- a/ANDROIDDEX-FORK.md
++++ b/ANDROIDDEX-FORK.md
+@@ -1,17 +1,27 @@
+-# Android Dex — scrcpy fork
++# Android Dex - scrcpy fork
+ 
+ This is a fork of [genymobile/scrcpy](https://github.com/genymobile/scrcpy)
+-rebased onto upstream `dev` (`d838d9d0`, post-v5.0.1, wire/protocol-compatible
+-with v5.0.1) used as the screen/control engine for Android Dex. scrcpy is
+-distributed under the Apache License 2.0 (see `LICENSE`); upstream copyright
+-notices are retained.
+-
+-Included from upstream `dev` (`v5.0.1..d838d9d0`): D3D11VA frame/renderer
+-shutdown crash fix and per-session HW/SW interop fallback, HiDPI physical-pixel
+-window and `--flex-display` sizing, `NewDisplayCapture` flex-display init-race
+-guards and `MediaCodec` init-failure leak fix, 10 s socket `SO_SNDTIMEO`
+-half-open stall protection and clean-exit `CleanUp` flush, `AudioPolicy`
+-unregister-on-stop leak fix, tunnel backlog=3, and keyboard/IME/shortcut fixes.
++rebased onto upstream **v5.2** (`ac19d5fc`), used as the screen/control engine
++for Android Dex. scrcpy is distributed under the Apache License 2.0
++(see `LICENSE`); upstream copyright notices are retained.
++
++## Baseline
++
++Upstream v5.0.1 -> v5.2 brought in, among other things:
++
++- Fix launching apps on a new display on Android 17+ (dfac7773, PR #7055) -
++  this replaces our local backport; the fork no longer carries it.
++- `--vd-desktop-mode` (f5922bfd, #7208/#7212/#7215): opt-in virtual display in
++  desktop mode. Requires system decorations (`--no-vd-system-decorations` is
++  mutually exclusive); Android renders the desktop (taskbar, freeform windows)
++  inside the virtual display. On Android 16 QPR3+/17 devices this is the
++  native desktop experience, streamed to the host.
++- `--vd-name` (30436a51), `--list-displays` details (5c0f4ce1),
++  `API_37_ANDROID_17 = CINNAMON_BUN` and `API_36_ANDROID_16 = BAKLAVA`,
++  SDL 3.4.22, FFmpeg 9.1, D3D11VA shutdown fixes, recorder packet-leak fixes,
++  EINTR read retries.
++- PR #7151 (shortcut modifier key-up) was NOT merged upstream; the fork keeps
++  it as patches 6-7.
+ 
+ ## Why a fork
+ 
+@@ -20,53 +30,59 @@ window). We maintain a fork so our Windows build can be rebuilt
+ deterministically with our branding and so server-side patches can land here
+ when the upstream protocol is not enough.
+ 
+-## Patches vs upstream `dev` (`d838d9d0`)
++## Patches vs upstream v5.2 (see `patches/scrcpy-fork/`)
+ 
+-1. `app/src/main.c` — terminal title set to `Android Dex`.
+-2. `app/src/sdl_hints.c` — `SDL_HINT_APP_NAME` set to `Android Dex`.
+-3. `app/scrcpy-windows.rc` — Windows version resource strings rebranded.
+-4. `app/src/screen.c` — with `--flex-display`, do not snap the SDL window
+-   back to the video frame size; request the virtual display to follow the
+-   current window using physical pixel window size (`sc_screen_get_window_size`)
+-   so an embedder can drive width/height on standard and HiDPI screens. The
++1. `app/src/main.c`, `app/src/sdl_hints.c`, `app/scrcpy-windows.rc` - rebrand
++   window/app strings to Android Dex.
++2. `app/src/screen.c` - with `--flex-display`, do not snap the SDL window back
++   to the video frame size; request the virtual display to follow the current
++   window using physical pixel window size (`sc_screen_get_window_size`) so an
++   embedder can drive width/height on standard and HiDPI screens. The
+    request is skipped when the frame-size change is the echo of our own resize
+    request or the display already matches the window (prevents a
+    resize/reconfigure loop under an embedder that resizes every frame).
+-5. `server/.../control/Controller.java` + `device/Device.java` — new
+-   `--start-app` prefix `&` (after the optional `+`): start the app with
++3. `app/src/screen.c` + resize-echo guard - the echo suppression above is a
++   separate patch (flex-display follow + guard); keep both if cherry-picking.
++4. `app/src/cli.c`, `options.c`, `options.h`, `scrcpy.c`,
++   `server/.../control/Controller.java`, `server/.../device/Device.java` -
++   new `--start-app` prefix `&` (after the optional `+`): start the app with
+    `FLAG_ACTIVITY_MULTIPLE_TASK | FLAG_ACTIVITY_NEW_DOCUMENT` so a desktop
+    window and the phone can run independent instances of the same app.
+    Plain `--start-app=pkg` (no prefix) is unchanged: the existing task moves
+-   to the target display.
+-6. `server/.../video/NewDisplayCapture.java` — emits an additional
+-   machine-readable log line `ANRDDX display=<id> size=<w>x<h> dpi=<d>` next
+-   to the human-readable `New display: ...` line, for embedders that must not
+-   parse human logs.
+-7. `server/.../AndroidVersions.java` + `video/NewDisplayCapture.java`
+-   (upstream PR #7055) — on Android 17+ (API 37) when virtual-display system
+-   decorations are enabled, request `VIRTUAL_DISPLAY_FLAG_ALLOWS_CONTENT_MODE_SWITCH`
+-   instead of `OWN_CONTENT_ONLY | SHOULD_SHOW_SYSTEM_DECORATIONS` so desktop
+-   launchers can open apps. `--no-vd-system-decorations` (AndroidDexOpen's
+-   per-app default) is unaffected and retains `OWN_CONTENT_ONLY`.
+-8. `app/src/pending_key.{c,h}` + `input_manager.{c,h}` + `app/tests/test_pending_key.c`
+-   (upstream PR #7151) — track key-down chord/action state by physical scancode
+-   so releasing a shortcut modifier before the key still delivers `ACTION_UP`
+-   and prevents latched keys or swallowed releases.
++   to the target display. Also emits the machine-readable
++   `ANRDDX display=<id> size=<w>x<h> dpi=<d>` log line for embedders.
++5. `app/src/pending_key.{c,h}` + `input_manager.{c,h}` +
++   `app/tests/test_pending_key.c` (upstream PR #7151) - track key-down chord
++   state by physical scancode so releasing a shortcut modifier before the key
++   still delivers `ACTION_UP` and prevents latched keys or swallowed releases.
++6. `server/.../wrappers/DisplayManager.java` - ignore activity size
++   restrictions on API 34+ virtual displays so forced-resizable apps behave.
++7. `app/src/cli.c` + `options.c/h` (`--scroll-step`) - wheel scroll scaling.
+ 
+ The `&` prefix and the `ANRDDX` line are additive: a client that never sends
+ them behaves exactly like upstream. Wire format is unchanged; the server
+-remains protocol-compatible with upstream v5.0.1 clients.
++remains protocol-compatible with upstream v5.2 clients.
++
++## Notes on the v5.2 rebase
++
++- The local backport of upstream PR #7055 (`NewDisplayCapture` content-mode
++  switch) was dropped: v5.1 absorbed it, and v5.2 extends it with the opt-in
++  desktop mode. `--vd-desktop-mode` requires system decorations
++  (`assert !vdDesktopMode || vdSystemDecorations`).
++- Desktop mode is the supported path for a single full-desktop virtual
++  display on Android 16 QPR3+/17 (the DeX-style mode). The host keeps the
++  per-app `--no-vd-system-decorations` default and exposes desktop mode as a
++  separate opt-in.
++- `API_37_ANDROID_17 = CINNAMON_BUN` now comes from upstream; the fork's
++  literal `API_36/37_ANDROID_*` constants were dropped in the rebase.
+ 
+ ## Client rebuild required
+ 
+-Patch 4 (`app/src/screen.c`), Patch 8 (`pending_key` / `input_manager.c`), and
+-the upstream `dev` client fixes (D3D11VA shutdown/interop, HiDPI physical
+-pixels, IME/input) require the Windows client to be **rebuilt** via Linux mingw
+-cross-build (`./release/build_windows.sh 64` or
+-`.github/workflows/build-engine.yml`). The dist copy of `scrcpy.exe` must be
+-refreshed after pulling changes to `app/src/`. Server-side patches (5, 6, 7) and
+-server-side `dev` fixes only require rebuilding `scrcpy-server` (JDK + Android
+-SDK, any OS).
++Client-side patches (1-7) require the Windows client to be rebuilt via Linux
++mingw cross-build (`./release/build_windows.sh 64` or
++`.github/workflows/build-engine.yml`). Server-side changes only require
++rebuilding `scrcpy-server` (JDK 17+ and the Android SDK;
++`./gradlew :server:assembleRelease`).
+ 
+ ## How to rebuild
+ 
+@@ -75,13 +91,13 @@ Windows (cross-compiled from Linux, the same path upstream releases use):
+ ```bash
+ apt install mingw-w64 mingw-w64-tools libz-mingw-w64-dev nasm make cmake curl
+ ./release/build_windows.sh 64   # writes the client into release/work/build-win64/dist
+-./gradlew.bat :server:assembleRelease  # server; needs JDK 17+ and the Android SDK
++./gradlew :server:assembleRelease  # server; JDK 17+ and the Android SDK
+ ```
+ 
+ The resulting `scrcpy.exe` and `scrcpy-server` are dropped into
+-`AndroidDexOpen/dist/` by the release packaging script in this repository.
++`AndroidDexOpen/dist/scrcpy-win64/`.
+ 
+ ## Upstream
+ 
+-- `master` → upstream release branch; `dev` → upstream development.
++- `master` = upstream release branch; `dev` = upstream development.
+ - Rebase our `androiddex` branch onto upstream before every release.

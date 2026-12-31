@@ -6,14 +6,21 @@
 library;
 
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart' as ffi;
 
-// --- FFI typedefs (libavcodec / libavutil, FFmpeg 7.x ABI) ---
+// --- FFI typedefs (libavcodec / libavutil, FFmpeg 7.x/8.x ABI) ---
+
+typedef _AvcodecVersionNative = Uint32 Function();
+typedef _AvcodecVersion = int Function();
 
 typedef _AvcodecFindDecoderNative = Pointer<Void> Function(Int32 id);
 typedef _AvcodecFindDecoder = Pointer<Void> Function(int id);
+
+typedef _AvcodecFindDecoderByNameNative = Pointer<Void> Function(Pointer<ffi.Utf8> name);
+typedef _AvcodecFindDecoderByName = Pointer<Void> Function(Pointer<ffi.Utf8> name);
 
 typedef _AvcodecAllocContext3Native = Pointer<Void> Function(Pointer<Void> codec);
 typedef _AvcodecAllocContext3 = Pointer<Void> Function(Pointer<Void> codec);
@@ -34,6 +41,9 @@ typedef _AvcodecAllocPacket = Pointer<Void> Function();
 typedef _AvPacketUnrefNative = Void Function(Pointer<Void> pkt);
 typedef _AvPacketUnref = void Function(Pointer<Void> pkt);
 
+typedef _AvPacketFreeNative = Void Function(Pointer<Pointer<Void>> pkt);
+typedef _AvPacketFree = void Function(Pointer<Pointer<Void>> pkt);
+
 typedef _AvNewPacketNative = Int32 Function(Pointer<Void> pkt, Int32 size);
 typedef _AvNewPacket = int Function(Pointer<Void> pkt, int size);
 
@@ -42,6 +52,9 @@ typedef _AvFrameAlloc = Pointer<Void> Function();
 
 typedef _AvFrameUnrefNative = Void Function(Pointer<Void> frame);
 typedef _AvFrameUnref = void Function(Pointer<Void> frame);
+
+typedef _AvFrameFreeNative = Void Function(Pointer<Pointer<Void>> frame);
+typedef _AvFrameFree = void Function(Pointer<Pointer<Void>> frame);
 
 typedef _AvcodecFlushBuffersNative = Void Function(Pointer<Void> ctx);
 typedef _AvcodecFlushBuffers = void Function(Pointer<Void> ctx);
@@ -73,13 +86,20 @@ typedef _DxgiReleaseNative = Uint32 Function(Pointer<Void> self);
 typedef _DxgiRelease = int Function(Pointer<Void> self);
 
 const int _kCodecIdH264 = 27;
+const int _kCodecIdHevc = 173;
+const int _kCodecIdAv1 = 225;
 const int _kPixFmtNv12 = 23;
 const int _kHwDeviceTypeD3d11va = 7;
 const int _kVendorIdNvidia = 0x10DE;
+const int _kVendorIdAmd = 0x1002;
+const int _kVendorIdIntel = 0x8086;
+const int _kVendorIdMicrosoftBasic = 0x1414;
+const int _kAverrorEagain = -11;
 // AVCodecContext.hw_device_ctx byte offset in avcodec-63 (FFmpeg 8.0),
 // determined empirically against the bundled DLL by brute-force probe:
 // writing the D3D11VA device ref at offset 560 is the only offset that
 // makes the H.264 decoder emit AV_PIX_FMT_D3D11VA_VLD frames.
+const int _kExpectedAvcodecMajor = 63;
 const int _kCodecCtxHwDeviceCtxOffset = 560;
 // AV_PIX_FMT_YUV420P == 0
 
@@ -201,38 +221,64 @@ class H264Decoder {
     this._ctx,
     this._pkt,
     this._frame,
+    this._nextFrame,
     this._sendPacket,
     this._receiveFrame,
     this._packetUnref,
+    this._packetFree,
     this._newPacket,
     this._frameUnref,
+    this._frameFree,
     this._flushBuffers,
+    this._freeContext,
     this._hwFrame,
     this._hwTransfer,
   );
 
   final Pointer<Void> _ctx;
   final Pointer<Void> _pkt;
-  final Pointer<Void> _frame;
+  Pointer<Void> _frame;
+  Pointer<Void> _nextFrame;
   final _AvcodecSendPacket _sendPacket;
   final _AvcodecReceiveFrame _receiveFrame;
   final _AvPacketUnref _packetUnref;
+  final _AvPacketFree _packetFree;
   final _AvNewPacket _newPacket;
   final _AvFrameUnref _frameUnref;
+  final _AvFrameFree _frameFree;
   final _AvcodecFlushBuffers _flushBuffers;
+  final _AvcodecFreeContext _freeContext;
+  bool _closed = false;
 
   /// Transfer frame + av_hwframe_transfer_data when D3D11VA hw decode
   /// is active; both null on the software path.
   final Pointer<Void>? _hwFrame;
   final _AvHwframeTransferData? _hwTransfer;
 
-  /// Find the DXGI adapter index whose VendorId is NVIDIA (0x10DE), or
-  /// null. FFmpeg's D3D11VA device string is this same DXGI index, so
-  /// the result passes straight to av_hwdevice_ctx_create. (An earlier
-  /// av_log callback approach never fired from Dart: listener
-  /// callbacks are not delivered while the isolate is blocked inside
-  /// the synchronous FFI create call.)
-  static int? _findNvidiaAdapterIndex() {
+  static String _findEngineDll(String engineDir, String prefix, String fallbackName) {
+    if (engineDir.isEmpty) return fallbackName;
+    final exact = '$engineDir\\$fallbackName';
+    if (File(exact).existsSync()) return exact;
+    try {
+      final lowerPrefix = '${prefix.toLowerCase()}-';
+      final matches = Directory(engineDir)
+          .listSync()
+          .whereType<File>()
+          .where((f) {
+            final name = f.uri.pathSegments.last.toLowerCase();
+            return name.startsWith(lowerPrefix) && name.endsWith('.dll');
+          })
+          .toList()
+        ..sort((a, b) => b.path.compareTo(a.path));
+      if (matches.isNotEmpty) return matches.first.path;
+    } catch (_) {}
+    return exact;
+  }
+
+  /// Find the best DXGI hardware adapter index (discrete NVIDIA/AMD with most
+  /// dedicated VRAM preferred, then Intel, ignoring Microsoft Basic Render
+  /// Driver), or null.
+  static int? _findPreferredAdapterIndex() {
     Pointer<Uint8>? iid;
     Pointer<Pointer<Void>>? factorySlot;
     Pointer<Void>? factory;
@@ -286,7 +332,9 @@ class H264Decoder {
       final adapterSlot = ffi.calloc<Pointer<Void>>();
       adapterSlotMem = adapterSlot.cast<Void>();
       desc = ffi.calloc<Uint8>(512);
-      int? found;
+      int? bestIdx;
+      int bestTier = -1;
+      int bestVram = -1;
       for (var i = 0; i < 16; i++) {
         final erc = enumAdapters(factory, i, adapterSlot);
         if (erc < 0) break;
@@ -296,14 +344,26 @@ class H264Decoder {
             .cast<NativeFunction<_DxgiGetDesc1Native>>()
             .asFunction<_DxgiGetDesc1>();
         if (getDesc1(adapter, desc.cast<Void>()) >= 0) {
-          // DXGI_ADAPTER_DESC: WCHAR Description[128], then VendorId.
+          // DXGI_ADAPTER_DESC: WCHAR Description[128] (256B), VendorId @256,
+          // DeviceId @260, SubSysId @264, Revision @268, DedicatedVideoMemory @272.
           final vendorId = Pointer<Uint32>.fromAddress(desc.address + 256).value;
-          if (vendorId == _kVendorIdNvidia) found = i;
+          final vram = sizeOf<IntPtr>() == 8
+              ? Pointer<Uint64>.fromAddress(desc.address + 272).value
+              : Pointer<Uint32>.fromAddress(desc.address + 272).value;
+          if (vendorId != _kVendorIdMicrosoftBasic) {
+            final tier = (vendorId == _kVendorIdNvidia || vendorId == _kVendorIdAmd)
+                ? (vram > 0 ? 3 : 1)
+                : (vendorId == _kVendorIdIntel ? 2 : 0);
+            if (tier > bestTier || (tier == bestTier && vram > bestVram)) {
+              bestTier = tier;
+              bestVram = vram;
+              bestIdx = i;
+            }
+          }
         }
         releaseObj(adapter);
-        if (found != null) break;
       }
-      return found;
+      return bestIdx;
     } catch (_) {
       return null;
     } finally {
@@ -333,13 +393,19 @@ class H264Decoder {
     } catch (_) {
       return null;
     }
-    final nvidiaIdx = _findNvidiaAdapterIndex();
+    final preferredIdx = _findPreferredAdapterIndex();
+    final seen = <String?>{};
     final order = <String?>[];
-    if (nvidiaIdx != null) order.add('$nvidiaIdx');
-    order.add(null);
-    order.add('0');
-    order.add('1');
-    order.add('3');
+    for (final dev in <String?>[
+      if (preferredIdx != null) '$preferredIdx',
+      null,
+      '0',
+      '1',
+      '2',
+      '3',
+    ]) {
+      if (seen.add(dev)) order.add(dev);
+    }
     for (final dev in order) {
       final holder = ffi.calloc<Pointer<Void>>();
       final devPtr = dev == null ? nullptr : dev.toNativeUtf8().cast<Char>();
@@ -352,17 +418,26 @@ class H264Decoder {
     return null;
   }
 
-  static H264Decoder load(String engineDir) {
-    String path(String dll) => engineDir.isEmpty ? dll : '$engineDir\\$dll';
-    // Preload dependencies by full path: avcodec-63 imports avutil-61 and
-    // swresample-7, and the Windows loader does not reliably search the
+  static H264Decoder load(String engineDir, {String codec = 'h264'}) {
+    final avutilPath = _findEngineDll(engineDir, 'avutil', 'avutil-61.dll');
+    final swresamplePath = _findEngineDll(engineDir, 'swresample', 'swresample-7.dll');
+    final avcodecPath = _findEngineDll(engineDir, 'avcodec', 'avcodec-63.dll');
+    // Preload dependencies by full path: avcodec imports avutil and
+    // swresample, and the Windows loader does not reliably search the
     // loading DLL's directory for its dependents.
-    DynamicLibrary.open(path('avutil-61.dll'));
-    DynamicLibrary.open(path('swresample-7.dll'));
-    final avcodec = DynamicLibrary.open(path('avcodec-63.dll'));
+    final avutil = DynamicLibrary.open(avutilPath);
+    DynamicLibrary.open(swresamplePath);
+    final avcodec = DynamicLibrary.open(avcodecPath);
 
+    final avcodecVersion =
+        avcodec.lookupFunction<_AvcodecVersionNative, _AvcodecVersion>('avcodec_version');
     final findDecoder = avcodec.lookupFunction<_AvcodecFindDecoderNative, _AvcodecFindDecoder>(
         'avcodec_find_decoder');
+    _AvcodecFindDecoderByName? findDecoderByName;
+    try {
+      findDecoderByName = avcodec.lookupFunction<_AvcodecFindDecoderByNameNative,
+          _AvcodecFindDecoderByName>('avcodec_find_decoder_by_name');
+    } catch (_) {}
     final allocContext = avcodec.lookupFunction<_AvcodecAllocContext3Native, _AvcodecAllocContext3>(
         'avcodec_alloc_context3');
     final open2 = avcodec.lookupFunction<_AvcodecOpen2Native, _AvcodecOpen2>('avcodec_open2');
@@ -373,56 +448,80 @@ class H264Decoder {
     final allocPacket = avcodec.lookupFunction<_AvcodecAllocPacketNative, _AvcodecAllocPacket>(
         'av_packet_alloc');
     final packetUnref = avcodec.lookupFunction<_AvPacketUnrefNative, _AvPacketUnref>('av_packet_unref');
+    final packetFree = avcodec.lookupFunction<_AvPacketFreeNative, _AvPacketFree>('av_packet_free');
     final newPacket = avcodec.lookupFunction<_AvNewPacketNative, _AvNewPacket>('av_new_packet');
-    final frameAlloc = DynamicLibrary.open(path('avutil-61.dll'))
-        .lookupFunction<_AvFrameAllocNative, _AvFrameAlloc>('av_frame_alloc');
-    final frameUnref = DynamicLibrary.open(path('avutil-61.dll'))
-        .lookupFunction<_AvFrameUnrefNative, _AvFrameUnref>('av_frame_unref');
+    final frameAlloc = avutil.lookupFunction<_AvFrameAllocNative, _AvFrameAlloc>('av_frame_alloc');
+    final frameUnref = avutil.lookupFunction<_AvFrameUnrefNative, _AvFrameUnref>('av_frame_unref');
+    final frameFree = avutil.lookupFunction<_AvFrameFreeNative, _AvFrameFree>('av_frame_free');
     final flushBuffers = avcodec.lookupFunction<_AvcodecFlushBuffersNative, _AvcodecFlushBuffers>(
         'avcodec_flush_buffers');
 
-    final codec = findDecoder(_kCodecIdH264);
-    if (codec.address == 0) {
-      throw StateError('avcodec_find_decoder(H264) returned null');
+    final normalizedCodec = switch (codec.toLowerCase()) {
+      'h265' || 'hevc' => 'hevc',
+      'av1' => 'av1',
+      _ => 'h264',
+    };
+    Pointer<Void> codecPtr = nullptr;
+    if (findDecoderByName != null) {
+      final namePtr = normalizedCodec.toNativeUtf8();
+      try {
+        codecPtr = findDecoderByName(namePtr);
+      } finally {
+        ffi.calloc.free(namePtr);
+      }
+    }
+    if (codecPtr.address == 0) {
+      final codecId = switch (normalizedCodec) {
+        'hevc' => _kCodecIdHevc,
+        'av1' => _kCodecIdAv1,
+        _ => _kCodecIdH264,
+      };
+      codecPtr = findDecoder(codecId);
+    }
+    if (codecPtr.address == 0) {
+      throw StateError('avcodec decoder not found for $normalizedCodec');
     }
     final freeContext =
         avcodec.lookupFunction<_AvcodecFreeContextNative, _AvcodecFreeContext>('avcodec_free_context');
 
-    // Prefer D3D11VA hardware decode (GPU; NVIDIA adapter preferred).
-    // Any failure falls back to the software decoder below.
+    // Prefer D3D11VA hardware decode (GPU; discrete adapter preferred),
+    // gated on matching avcodec ABI major version so offset 560 cannot
+    // corrupt a future FFmpeg major version. Any failure falls back to CPU.
     Pointer<Void>? hwFrame;
     _AvHwframeTransferData? hwTransfer;
-    var ctx = allocContext(codec);
+    var ctx = allocContext(codecPtr);
     var rc = -1;
-    try {
-      final avutilLib = DynamicLibrary.open(path('avutil-61.dll'));
-      final hwRef = _createD3d11vaDevice(avutilLib);
-      if (hwRef != null) {
-        final bufferRef =
-            avutilLib.lookupFunction<_AvBufferRefNative, _AvBufferRef>('av_buffer_ref');
-        final bufferUnref =
-            avutilLib.lookupFunction<_AvBufferUnrefNative, _AvBufferUnref>('av_buffer_unref');
-        Pointer<Pointer<Void>>.fromAddress(ctx.address + _kCodecCtxHwDeviceCtxOffset).value =
-            bufferRef(hwRef);
-        rc = open2(ctx, codec, nullptr);
-        _unrefBuffer(bufferUnref, hwRef);
-        if (rc >= 0) {
-          hwTransfer = avutilLib.lookupFunction<_AvHwframeTransferDataNative, _AvHwframeTransferData>(
-              'av_hwframe_transfer_data');
-          hwFrame = frameAlloc();
+    final avcodecMajor = avcodecVersion() >> 16;
+    if (avcodecMajor == _kExpectedAvcodecMajor) {
+      try {
+        final hwRef = _createD3d11vaDevice(avutil);
+        if (hwRef != null) {
+          final bufferRef =
+              avutil.lookupFunction<_AvBufferRefNative, _AvBufferRef>('av_buffer_ref');
+          final bufferUnref =
+              avutil.lookupFunction<_AvBufferUnrefNative, _AvBufferUnref>('av_buffer_unref');
+          Pointer<Pointer<Void>>.fromAddress(ctx.address + _kCodecCtxHwDeviceCtxOffset).value =
+              bufferRef(hwRef);
+          rc = open2(ctx, codecPtr, nullptr);
+          _unrefBuffer(bufferUnref, hwRef);
+          if (rc >= 0) {
+            hwTransfer = avutil.lookupFunction<_AvHwframeTransferDataNative, _AvHwframeTransferData>(
+                'av_hwframe_transfer_data');
+            hwFrame = frameAlloc();
+          }
         }
+      } catch (_) {
+        hwFrame = null;
+        hwTransfer = null;
+        rc = -1;
       }
-    } catch (_) {
-      hwFrame = null;
-      hwTransfer = null;
-      rc = -1;
     }
     if (rc < 0) {
       final dead = ctx;
-      ctx = allocContext(codec);
-      rc = open2(ctx, codec, nullptr);
+      ctx = allocContext(codecPtr);
+      rc = open2(ctx, codecPtr, nullptr);
       if (rc < 0) {
-        throw StateError('avcodec_open2(H264) failed: $rc');
+        throw StateError('avcodec_open2($normalizedCodec) failed: $rc');
       }
       final holder = ffi.calloc<Pointer<Void>>();
       holder.value = dead;
@@ -435,18 +534,23 @@ class H264Decoder {
       ctx,
       allocPacket(),
       frameAlloc(),
+      frameAlloc(),
       sendPacket,
       receiveFrame,
       packetUnref,
+      packetFree,
       newPacket,
       frameUnref,
+      frameFree,
       flushBuffers,
+      freeContext,
       hwFrame,
       hwTransfer,
     );
   }
 
   void _send(Uint8List bytes) {
+    if (_closed) return;
     _packetUnref(_pkt);
     final rc = _newPacket(_pkt, bytes.length);
     if (rc < 0) return;
@@ -455,7 +559,14 @@ class H264Decoder {
     // typing quirks across SDK versions.
     final dataPtr = Pointer<Uint8>.fromAddress(_pkt.cast<Uint64>()[3]);
     dataPtr.asTypedList(bytes.length).setAll(0, bytes);
-    _sendPacket(_ctx, _pkt);
+    final sendRc = _sendPacket(_ctx, _pkt);
+    if (sendRc == _kAverrorEagain) {
+      // Drain buffered output and retry once so packets are not lost.
+      while (_receiveFrame(_ctx, _nextFrame) >= 0) {
+        _frameUnref(_nextFrame);
+      }
+      _sendPacket(_ctx, _pkt);
+    }
   }
 
   /// Feed an SPS/PPS config packet (Annex-B), then drain any ready frame.
@@ -515,11 +626,21 @@ class H264Decoder {
   }
 
   YuvFrame? _receiveYuv() {
+    if (_closed) return null;
     final rc = _receiveFrame(_ctx, _frame);
     if (rc < 0) {
       _frameUnref(_frame);
       return null; // EAGAIN/EOF: no frame ready yet
     }
+    // Drain any queued frames so multi-frame packets don't add latency;
+    // swap pointers to keep only the newest decoded frame.
+    while (_receiveFrame(_ctx, _nextFrame) >= 0) {
+      _frameUnref(_frame);
+      final tmp = _frame;
+      _frame = _nextFrame;
+      _nextFrame = tmp;
+    }
+    _frameUnref(_nextFrame);
     var src = _frame;
     var srcIsHwTransfer = false;
     try {
@@ -592,14 +713,29 @@ class H264Decoder {
 
   /// Drop all buffered frames (used after RESET_VIDEO resync so the next
   /// IDR decodes into a clean decoder state).
-  void flush() => _flushBuffers(_ctx);
+  void flush() {
+    if (!_closed) _flushBuffers(_ctx);
+  }
 
   void close() {
+    if (_closed) return;
+    _closed = true;
     _packetUnref(_pkt);
     _frameUnref(_frame);
+    _frameUnref(_nextFrame);
     if (_hwFrame != null) _frameUnref(_hwFrame);
-    // Context/packet/frame allocations leak on close — process-lifetime
-    // objects in practice (one per window, freed at host exit). Deliberate
-    // prototype tradeoff; av*_free calls can be added with the leak audit.
+
+    void freePtr(void Function(Pointer<Pointer<Void>>) fn, Pointer<Void> ptr) {
+      final holder = ffi.calloc<Pointer<Void>>();
+      holder.value = ptr;
+      fn(holder);
+      ffi.calloc.free(holder);
+    }
+
+    freePtr(_packetFree, _pkt);
+    freePtr(_frameFree, _frame);
+    freePtr(_frameFree, _nextFrame);
+    if (_hwFrame != null) freePtr(_frameFree, _hwFrame);
+    freePtr(_freeContext, _ctx);
   }
 }

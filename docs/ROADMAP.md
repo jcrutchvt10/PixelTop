@@ -29,7 +29,37 @@
   loudly instead of shipping silently-unsigned bits. Deferred deliberately:
   it needs a key to be created and kept, not code.
 
-## v1.2
+## v1.2 (2026-12-29) - engine & platform refresh
+
+- [x] Engine fork rebased onto upstream **scrcpy v5.2** (from 5.0.1+dev).
+      The local PR #7055 backport was dropped (upstream `dfac7773`); fork is
+      now 11 patches. See `docs/VENDORED-SCRCPY.md` and `patches/BASE`.
+- [x] **Android desktop mode (experimental)**: dock button launches a virtual
+      display in Android 16 QPR3+/17 desktop mode via upstream
+      `--vd-desktop-mode` (5.2). Verified on Pixel 9 Pro XL / Android 17.
+      See `docs/DESKTOP-MODE.md`.
+- [x] Companion: AGP 8.7.3 -> 9.5.3, Gradle 8.9 -> 9.9.4, Kotlin plugin
+      removed (AGP 9 built-in Kotlin), compile/target SDK 36 -> 37,
+      core-ktx 1.13.1 -> 1.20.0, appcompat 1.7.0 -> 1.8.0,
+      okhttp 4.12.0 -> 5.5.1, versionCode 4 / versionName 1.3.
+- [x] Host: Flutter 3.50.2 -> 3.50.4; fuzz-hardened `CompanionState`
+      (adversarial frames no longer throw; regression tests added).
+- [x] MSIX packaging script (`scripts/package_msix.ps1`) + winget manifests
+      (`packaging/winget/`); engine freshness check
+      (`scripts/check_engine_freshness.ps1`) wired into CI; CI also runs
+      `flutter test --coverage`.
+- [x] Optional KernelSU module to persist the windowing globals at boot
+      (`scripts/kernelsu/`) - removes the host's need to write device-wide
+      settings on rooted devices.
+- [ ] Release signing + hosted MSIX + winget submission (release infra).
+- [x] Desktop session mode: dock toggle opens one desktop VD; drawer launches route into it; multi-instance via --activity-multiple-task; query-activities LAUNCHER resolution (no resolver for multi-launcher apps)
+- [x] UHID keyboard/mouse input option (Settings > Performance/Input); phone keeps its own display and stays usable
+- [x] Launcher resolver disambiguation fixed (query-activities) + launchable-apps filtering in the drawer (no more dead tiles)
+- [x] texture->embedded fallback on failure; engine-log.txt diagnostics at %APPDATA%\Android Desktop\engine-log.txt
+- [ ] Per-window audio: see `docs/PER-WINDOW-AUDIO.md` - requires a fork
+      patch (`--audio-output=<endpoint>`); not yet scheduled.
+
+## v1.3 backlog (unscheduled)
 
 - [x] Wireless pairing flow (`adb pair`) with discovery
 
@@ -41,7 +71,7 @@
 
 - [ ] Window taskbar integration inside the host (focus, close, minimize)
 - [ ] Multi-device support (per-device engine supervisors)
-- [ ] Game controls / key remapping presets (XInput is not suitable; use virtual touch injection via scrcpy control messages)
+- [ ] Game controls / key remapping presets (scrcpy >=5.2 ships native gamepad injection; evaluate `--gamepad` before building custom XInput mapping)
 - [ ] scrcpy Windows client cross-rebuild pipeline for fork patches (screen.c)
 - [ ] Send-to-phone / send-to-desktop window actions
 
@@ -71,3 +101,5 @@ Audio **output** is therefore in scope and shipped. Out of scope:
   `AdbClient.rootFallback` retries a **failed** `wm`/`settings`/`input`/`am`
   command as `su -c` after the unprivileged attempt, only when `su` is
   present. Core behavior is identical without root.)*
+
+

@@ -1,7 +1,7 @@
-From 57a939e0b2c80e60c6d1578b0f9cc3f59e532c88 Mon Sep 17 00:00:00 2001
+From 2a7a1f8f5ac0816610fbfebc4c0229a2d6a3c14e Mon Sep 17 00:00:00 2001
 From: Android Dex <dev@localhost>
 Date: Tue, 3 Nov 2026 12:10:06 -0500
-Subject: [PATCH 01/10] rebrand window/app strings to Android Dex; add fork
+Subject: [PATCH 01/11] rebrand window/app strings to Android Dex; add fork
  notes
 
 ---
@@ -16,7 +16,7 @@ Subject: [PATCH 01/10] rebrand window/app strings to Android Dex; add fork
 
 diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
 new file mode 100644
-index 0000000..01ef820
+index 00000000..01ef820e
 --- /dev/null
 +++ b/ANDROIDDEX-FORK.md
 @@ -0,0 +1,41 @@
@@ -62,7 +62,7 @@ index 0000000..01ef820
 +- `master` → upstream release branch; `dev` → upstream development.
 +- Rebase our `androiddex` branch onto upstream before every release.
 diff --git a/app/scrcpy-windows.rc b/app/scrcpy-windows.rc
-index a7a5c87..a074127 100644
+index f3dd1f9f..c2439625 100644
 --- a/app/scrcpy-windows.rc
 +++ b/app/scrcpy-windows.rc
 @@ -8,11 +8,11 @@ BEGIN
@@ -77,14 +77,14 @@ index a7a5c87..a074127 100644
        VALUE "OriginalFilename", "scrcpy.exe"
 -      VALUE "ProductName", "scrcpy"
 +      VALUE "ProductName", "Android Dex"
-       VALUE "ProductVersion", "5.0.1"
+       VALUE "ProductVersion", "5.2"
      END
    END
 diff --git a/app/src/main.c b/app/src/main.c
-index 89d7829..6c245dc 100644
+index 3ed88106..7ecd5759 100644
 --- a/app/src/main.c
 +++ b/app/src/main.c
-@@ -60,7 +60,7 @@ main_scrcpy(int argc, char *argv[]) {
+@@ -61,7 +61,7 @@ main_scrcpy(int argc, char *argv[]) {
  
      if (args.opts.update_terminal_title) {
          sc_term_save_title();
@@ -94,7 +94,7 @@ index 89d7829..6c245dc 100644
      }
  
 diff --git a/app/src/sdl_hints.c b/app/src/sdl_hints.c
-index f90dc01..71f7d36 100644
+index f90dc012..71f7d366 100644
 --- a/app/src/sdl_hints.c
 +++ b/app/src/sdl_hints.c
 @@ -9,7 +9,7 @@ sc_sdl_set_hints(const char *render_driver, bool disable_screensaver) {
@@ -108,7 +108,7 @@ index f90dc01..71f7d36 100644
  
 diff --git a/gradle-build.log b/gradle-build.log
 new file mode 100644
-index 0000000..c0dd566
+index 00000000..c0dd5668
 --- /dev/null
 +++ b/gradle-build.log
 @@ -0,0 +1,60 @@

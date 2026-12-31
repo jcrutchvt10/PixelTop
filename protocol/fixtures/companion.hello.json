@@ -1,7 +1,15 @@
 {
   "type": "companion.hello",
-  "version": 1,
+  "version": 2,
   "device": "Pixel 9 Pro XL",
   "android": 37,
-  "capabilities": ["notifications", "volume", "ping", "media", "state"]
+  "capabilities": [
+    "notifications",
+    "volume",
+    "ping",
+    "media",
+    "state",
+    "shell-rpc",
+    "clipboard"
+  ]
 }

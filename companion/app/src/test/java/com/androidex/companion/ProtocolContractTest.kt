@@ -29,12 +29,31 @@ class ProtocolContractTest {
             (0 until array.length()).map { array.getJSONObject(it) }
         }
 
+    /**
+     * Deep JSON equality on public API only. The android-37 test stub no
+     * longer carries JSONObject.similar(), so keep this self-contained.
+     */
+    private fun jsonEqual(a: JSONObject, b: JSONObject): Boolean {
+        val aKeys = a.keys().asSequence().toSet()
+        val bKeys = b.keys().asSequence().toSet()
+        if (aKeys != bKeys) return false
+        return aKeys.all { k -> jsonValueEqual(a.get(k), b.get(k)) }
+    }
+
+    private fun jsonValueEqual(x: Any?, y: Any?): Boolean = when {
+        x is JSONObject && y is JSONObject -> jsonEqual(x, y)
+        x is JSONArray && y is JSONArray -> x.length() == y.length() &&
+            (0 until x.length()).all { jsonValueEqual(x.get(it), y.get(it)) }
+        x is Number && y is Number -> x.toDouble() == y.toDouble()
+        else -> x == y
+    }
+
     /** Walks up from the Gradle working directory so the test survives layout changes. */
     private fun findFixturesDir(): File {
         var dir: File? = File("").absoluteFile
         while (dir != null) {
             val candidate = File(dir, "protocol/fixtures/manifest.json")
-            if (candidate.isFile) return candidate.parentFile
+            if (candidate.isFile) return candidate.parentFile!!
             dir = dir.parentFile
         }
         fail("could not find protocol/fixtures/manifest.json above ${File("").absolutePath}")
@@ -188,7 +207,7 @@ class ProtocolContractTest {
         )
         assertTrue(
             "built hello differs from fixture\nfixture: $fixture\nbuilt:   $built",
-            fixture.similar(built),
+            jsonEqual(fixture, built),
         )
         assertEquals(Protocol.VERSION, built.getInt("version"))
     }

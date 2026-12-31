@@ -32,8 +32,9 @@ socket close.
 | `device.ping` | `nonce` (string) | companion answers with `device.pong` |
 | `apps.request_catalog` | `known_icon_packages` (string[]), `known_icon_hashes` (object map pkg→hash) | app/label/icon catalog sync |
 | `notification.reply` | `key`, `text` | reply to a notification via its RemoteInput action (the companion holds the PendingIntent for notifications it reported with `replyable: true`) |
+| `notification.cancel` | `key` | dismiss a single device notification (`NotificationListenerService.cancelNotification`) |
 | `notification.clear_all` | — | clear all device notifications (`NotificationListenerService.cancelAllNotifications`); host also clears its local list |
-| `clipboard.set` | `text` | set the device clipboard (used by the dock Paste action: companion sets clip, host injects Ctrl+V on the focused virtual display; unicode/emoji safe) |
+| `clipboard.set` | `text`, `nonce?` | set the device clipboard (used by the dock Paste action: companion sets clip, responds with `clipboard.ack`, host injects KEYCODE_PASTE on the focused virtual display; unicode/emoji safe) |
 
 ## Companion → host
 
@@ -45,8 +46,9 @@ socket close.
 | `volume_update` | `streams[]` (`stream_name`, `current`, `max`, `available`) | media/ring/notification/alarm |
 | `companion.permissions` | `level`, `message`, `timestamp`, `data` | notification-access and related grants |
 | `listener.connected` / `listener.disconnected` | — | NotificationListenerService bind state, reported by the listener itself |
-| `notification` | `key` (stable, `StatusBarNotification.getKey()`), `package`, `title`, `text`, `posted_at` (epoch ms), `id`, `removed`, `is_ongoing`, `category?`, `app_label?`, `group?`, `replyable` | posted or removed; ongoing notifications (media, nav, downloads) are forwarded; the bridge's own notification and group summaries are not; `replyable` means a free-form reply action exists |
-| `apps.catalog` | `apps[]` (`package`, `label`, `icon_hash?`, `icon?` base64 PNG, …) | app/label/icon catalog, batched (12), incremental via hashes |
+| `notification` | `key` (stable, `StatusBarNotification.getKey()`), `package`, `title`, `text`, `posted_at` (epoch ms), `id`, `removed`, `is_ongoing`, `category?`, `app_label?`, `group?`, `big_text?`, `sub_text?`, `replyable` | posted or removed; ongoing notifications (media, nav, downloads) are forwarded; the bridge's own notification and group summaries are not; `replyable` means a free-form reply action exists |
+| `apps.catalog` | `apps[]` (`package`, `label`, `icon_hash?`, `icon?` base64 PNG, `screen_orientation?`, `is_launchable?`, …) | app/label/icon catalog, batched (12), incremental via hashes |
+| `clipboard.ack` | `ok`, `nonce?` | acknowledgement after `clipboard.set` applies on the device |
 | `media.state` | `package`, `title?`, `artist?`, `album?`, `playing`, `position_ms?`, `duration_ms?`, `speed?` (playback rate), `position_updated_at?` (device elapsedRealtime anchor), `artwork_base64?` | active media session; the host interpolates position from `position_ms` + `speed` between reports. `position_updated_at` is device-clock and informational; host interpolation anchors on receipt time |
 | `media.remove` | `package` | session ended |
 | `display.focus` | `package`, `display_id`, `timestamp` | latest foreground package on a display (UsageStats; display 0 = phone), sent on change |
@@ -63,6 +65,26 @@ socket close.
 `version` is an integer. Hosts and companions must ignore messages with a
 higher `version` than they understand, and must not fail the connection on
 unknown `type`s.
+
+History:
+
+- **v2** — `companion.hello` capabilities extended with `shell-rpc` and
+  `clipboard` (reserved for the generic shell RPC and explicit clipboard
+  transfer channels; older companions simply omit them and the host treats
+  them as unsupported via `CompanionState.supports(...)`). No frame shape
+  changed, so v1 hosts can still parse v2 hellos.
+- **v1** — initial contract: hello/ping/pong, notifications, media, volume,
+  device state, display focus, app catalog, clipboard.
+
+The current capability set is the single source of truth in
+`host/lib/src/protocol.dart` (`companionCapabilities`) and
+`companion/.../Protocol.kt` (`CAPABILITIES`); the contract tests assert both
+match `companion.hello.json`.
+
+Capability negotiation rule: the host MUST check
+`CompanionState.supports('<cap>')` before sending a capability-gated frame.
+A missing capability means "not supported by this companion build", never an
+error.
 
 ## Contract fixtures
 

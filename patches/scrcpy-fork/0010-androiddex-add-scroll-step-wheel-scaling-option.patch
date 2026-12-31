@@ -1,7 +1,7 @@
-From fb4fb9b30af41eec34aa9381befd15e7f286c0bc Mon Sep 17 00:00:00 2001
+From fd7babe7b8e612bbd68fbea9120183ad0b2349cc Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Wed, 9 Dec 2026 15:54:56 -0500
-Subject: [PATCH] androiddex: add --scroll-step wheel scaling option
+Subject: [PATCH 10/11] androiddex: add --scroll-step wheel scaling option
 
 Scale SDL mouse wheel x/y by a new float option in
 sc_input_manager_process_mouse_wheel (default 1.0 = one Android scroll
@@ -21,18 +21,18 @@ input_manager_params -> sc_input_manager. OTG params set 1.0f.
  9 files changed, 32 insertions(+), 2 deletions(-)
 
 diff --git a/app/src/cli.c b/app/src/cli.c
-index e2b313f..d9d1584 100644
+index 4486e5c6..06b9f170 100644
 --- a/app/src/cli.c
 +++ b/app/src/cli.c
-@@ -112,6 +112,7 @@ enum {
-     OPT_IGNORE_VIDEO_ENCODER_CONSTRAINTS,
-     OPT_NO_TERMINAL_TITLE,
+@@ -114,6 +114,7 @@ enum {
      OPT_HWDEC,
+     OPT_VD_NAME,
+     OPT_VD_DESKTOP_MODE,
 +    OPT_SCROLL_STEP,
  };
  
  struct sc_option {
-@@ -544,6 +545,15 @@ static const struct sc_option options[] = {
+@@ -546,6 +547,15 @@ static const struct sc_option options[] = {
          .text = "Limit the frame rate of screen capture (officially supported "
                  "since Android 10, but may work on earlier versions).",
      },
@@ -48,7 +48,7 @@ index e2b313f..d9d1584 100644
      {
          .longopt_id = OPT_MIN_SIZE_ALIGNMENT,
          .longopt = "min-size-alignment",
-@@ -2602,6 +2612,17 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
+@@ -2618,6 +2628,17 @@ parse_args_with_getopt(struct scrcpy_cli_args *args, int argc, char *argv[],
              case OPT_MAX_FPS:
                  opts->max_fps = optarg;
                  break;
@@ -67,7 +67,7 @@ index e2b313f..d9d1584 100644
                  if (!parse_max_size(optarg, &opts->max_size)) {
                      return false;
 diff --git a/app/src/input_manager.c b/app/src/input_manager.c
-index 7ff6c41..6fbe372 100644
+index 7ff6c41a..6fbe3729 100644
 --- a/app/src/input_manager.c
 +++ b/app/src/input_manager.c
 @@ -33,6 +33,7 @@ sc_input_manager_init(struct sc_input_manager *im,
@@ -90,7 +90,7 @@ index 7ff6c41..6fbe372 100644
      };
  
 diff --git a/app/src/input_manager.h b/app/src/input_manager.h
-index b390b9f..6b44b56 100644
+index b390b9f2..6b44b56b 100644
 --- a/app/src/input_manager.h
 +++ b/app/src/input_manager.h
 @@ -30,6 +30,7 @@ struct sc_input_manager {
@@ -110,7 +110,7 @@ index b390b9f..6b44b56 100644
  };
  
 diff --git a/app/src/options.c b/app/src/options.c
-index 97b23de..11fb756 100644
+index 5b1054d6..adfe8a56 100644
 --- a/app/src/options.c
 +++ b/app/src/options.c
 @@ -18,6 +18,7 @@ const struct scrcpy_options scrcpy_options_default = {
@@ -122,7 +122,7 @@ index 97b23de..11fb756 100644
      .video_codec = SC_CODEC_H264,
      .audio_codec = SC_CODEC_OPUS,
 diff --git a/app/src/options.h b/app/src/options.h
-index 1eba9a8..6f5c88b 100644
+index 54ad8368..c48e7535 100644
 --- a/app/src/options.h
 +++ b/app/src/options.h
 @@ -300,6 +300,7 @@ struct scrcpy_options {
@@ -134,10 +134,10 @@ index 1eba9a8..6f5c88b 100644
      enum sc_orientation_lock capture_orientation_lock;
      enum sc_orientation display_orientation;
 diff --git a/app/src/scrcpy.c b/app/src/scrcpy.c
-index bc31a6d..b42ffb8 100644
+index 1055706f..7df5ac18 100644
 --- a/app/src/scrcpy.c
 +++ b/app/src/scrcpy.c
-@@ -804,6 +804,7 @@ aoa_complete:
+@@ -807,6 +807,7 @@ aoa_complete:
              .mouse_bindings = options->mouse_bindings,
              .text_input = text_input,
              .legacy_paste = options->legacy_paste,
@@ -146,7 +146,7 @@ index bc31a6d..b42ffb8 100644
              .shortcut_mods = options->shortcut_mods,
              .window_title = window_title,
 diff --git a/app/src/screen.c b/app/src/screen.c
-index b435c18..c3d0341 100644
+index b435c18f..c3d03411 100644
 --- a/app/src/screen.c
 +++ b/app/src/screen.c
 @@ -724,6 +724,7 @@ sc_screen_init(struct sc_screen *screen,
@@ -158,7 +158,7 @@ index b435c18..c3d0341 100644
          .shortcut_mods = params->shortcut_mods,
      };
 diff --git a/app/src/screen.h b/app/src/screen.h
-index 90bec27..234f523 100644
+index 90bec270..234f523c 100644
 --- a/app/src/screen.h
 +++ b/app/src/screen.h
 @@ -128,6 +128,7 @@ struct sc_screen_params {
@@ -170,7 +170,7 @@ index 90bec27..234f523 100644
  
      const char *window_title;
 diff --git a/app/src/usb/scrcpy_otg.c b/app/src/usb/scrcpy_otg.c
-index 2bfeaef..a78662c 100644
+index 2bfeaef9..a78662c0 100644
 --- a/app/src/usb/scrcpy_otg.c
 +++ b/app/src/usb/scrcpy_otg.c
 @@ -241,6 +241,7 @@ scrcpy_otg(struct scrcpy_options *options) {
@@ -181,6 +181,3 @@ index 2bfeaef..a78662c 100644
          .clipboard_autosync = false,
          .shortcut_mods = options->shortcut_mods,
          .window_title = window_title,
--- 
-2.56.1.windows.1
-

@@ -79,154 +79,162 @@ class _NotificationsPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final notifications = controller.companion.notifications;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
+    return ListenableBuilder(
+      listenable: controller.companion,
+      builder: (context, _) {
+        final notifications = controller.companion.notifications;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Icon(Icons.notifications_rounded, color: Color(0xFF7CC4FF)),
-            const SizedBox(width: 10),
-            const Text(
-              'Notifications',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 22,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const Spacer(),
-            IconButton(
-              tooltip: 'Open companion app',
-              onPressed: onOpenCompanion,
-              icon: const Icon(Icons.tune_rounded),
-            ),
-            IconButton(
-              tooltip: 'Close notifications',
-              onPressed: onClose,
-              icon: const Icon(Icons.close_rounded),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            Text(
-              '${notifications.length} notification(s)',
-              style: const TextStyle(color: Colors.white54),
-            ),
-            const Spacer(),
-            TextButton.icon(
-              onPressed: notifications.isEmpty
-                  ? null
-                  : controller.clearNotifications,
-              icon: const Icon(Icons.clear_all_rounded),
-              label: const Text('Clear'),
-            ),
-          ],
-        ),
-        const Divider(color: Colors.white12, height: 22),
-        Expanded(
-          child: notifications.isEmpty
-              ? const Center(
-                  child: Text(
-                    'No notifications from the device.',
-                    style: TextStyle(color: Colors.white38),
+            Row(
+              children: [
+                const Icon(Icons.notifications_rounded, color: Color(0xFF7CC4FF)),
+                const SizedBox(width: 10),
+                const Text(
+                  'Notifications',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
                   ),
-                )
-              : ListView.separated(
-                  itemCount: notifications.length,
-                  separatorBuilder: (_, _) =>
-                      const Divider(color: Colors.white12, height: 1),
-                  itemBuilder: (context, index) {
-                    final notification = notifications[index];
-                    return Material(
-                      type: MaterialType.transparency,
-                      child: ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: CircleAvatar(
-                          backgroundColor: iconFor(notification.packageName).color,
-                          child: Icon(
-                            notification.isOngoing
-                                ? Icons.sync_rounded
-                                : iconFor(notification.packageName).icon,
-                            color: iconFor(notification.packageName).foreground,
-                            size: 19,
-                          ),
-                        ),
-                        title: Row(
-                          children: [
-                            if (notification.isOngoing) ...[
-                              Tooltip(
-                                message: 'Ongoing (music, navigation, downloads…)',
-                                child: const Icon(Icons.sync_rounded, size: 13, color: Color(0xFF7CC4FF)),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            Expanded(
-                              child: Text(
-                                notification.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              _formatTime(notification.postedAt),
-                              style: const TextStyle(
-                                color: Colors.white38,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        ),
-                        subtitle: Text(
-                          notification.text.isEmpty
-                              ? (notification.appLabel.isNotEmpty
-                                  ? notification.appLabel
-                                  : friendlyLabel(notification.packageName))
-                              : notification.text,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white70),
-                        ),
-                        trailing: Wrap(
-                          spacing: 2,
-                          children: [
-                            if (notification.replyable)
-                              IconButton(
-                                tooltip: 'Reply',
-                                icon: const Icon(Icons.reply_rounded, size: 18, color: Color(0xFF7CC4FF)),
-                                onPressed: () => _ReplySheet.show(context, notification, controller),
-                              ),
-                            IconButton(
-                              tooltip:
-                                  'Open ${friendlyLabel(notification.packageName)}',
-                              icon: const Icon(
-                                Icons.open_in_new_rounded,
-                                size: 18,
-                              ),
-                              onPressed: () =>
-                                  onLaunchPackage(notification.packageName),
-                            ),
-                            IconButton(
-                              tooltip: 'Dismiss',
-                              icon: const Icon(Icons.close_rounded, size: 18),
-                              onPressed: () => controller.dismissNotification(
-                                notification.dedupeKey,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
                 ),
-        ),
-      ],
+                const Spacer(),
+                IconButton(
+                  tooltip: 'Open companion app',
+                  onPressed: onOpenCompanion,
+                  icon: const Icon(Icons.tune_rounded),
+                ),
+                IconButton(
+                  tooltip: 'Close notifications',
+                  onPressed: onClose,
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Text(
+                  '${notifications.length} notification(s)',
+                  style: const TextStyle(color: Colors.white54),
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: notifications.isEmpty
+                      ? null
+                      : controller.clearNotifications,
+                  icon: const Icon(Icons.clear_all_rounded),
+                  label: const Text('Clear'),
+                ),
+              ],
+            ),
+            const Divider(color: Colors.white12, height: 22),
+            Expanded(
+              child: notifications.isEmpty
+                  ? const Center(
+                      child: Text(
+                        'No notifications from the device.',
+                        style: TextStyle(color: Colors.white38),
+                      ),
+                    )
+                  : ListView.separated(
+                      itemCount: notifications.length,
+                      separatorBuilder: (_, _) =>
+                          const Divider(color: Colors.white12, height: 1),
+                      itemBuilder: (context, index) {
+                        final notification = notifications[index];
+                        final bodyText = notification.bigText.isNotEmpty
+                            ? notification.bigText
+                            : notification.text;
+                        return Material(
+                          type: MaterialType.transparency,
+                          child: ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: CircleAvatar(
+                              backgroundColor: iconFor(notification.packageName).color,
+                              child: Icon(
+                                notification.isOngoing
+                                    ? Icons.sync_rounded
+                                    : iconFor(notification.packageName).icon,
+                                color: iconFor(notification.packageName).foreground,
+                                size: 19,
+                              ),
+                            ),
+                            title: Row(
+                              children: [
+                                if (notification.isOngoing) ...[
+                                  Tooltip(
+                                    message: 'Ongoing (music, navigation, downloads…)',
+                                    child: const Icon(Icons.sync_rounded, size: 13, color: Color(0xFF7CC4FF)),
+                                  ),
+                                  const SizedBox(width: 6),
+                                ],
+                                Expanded(
+                                  child: Text(
+                                    notification.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  _formatTime(notification.postedAt),
+                                  style: const TextStyle(
+                                    color: Colors.white38,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            subtitle: Text(
+                              bodyText.isEmpty
+                                  ? (notification.appLabel.isNotEmpty
+                                      ? notification.appLabel
+                                      : friendlyLabel(notification.packageName))
+                                  : bodyText,
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white70),
+                            ),
+                            trailing: Wrap(
+                              spacing: 2,
+                              children: [
+                                if (notification.replyable)
+                                  IconButton(
+                                    tooltip: 'Reply',
+                                    icon: const Icon(Icons.reply_rounded, size: 18, color: Color(0xFF7CC4FF)),
+                                    onPressed: () => _ReplySheet.show(context, notification, controller),
+                                  ),
+                                IconButton(
+                                  tooltip:
+                                      'Open ${friendlyLabel(notification.packageName)}',
+                                  icon: const Icon(
+                                    Icons.open_in_new_rounded,
+                                    size: 18,
+                                  ),
+                                  onPressed: () =>
+                                      onLaunchPackage(notification.packageName),
+                                ),
+                                IconButton(
+                                  tooltip: 'Dismiss',
+                                  icon: const Icon(Icons.close_rounded, size: 18),
+                                  onPressed: () => controller.dismissNotification(
+                                    notification.dedupeKey,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -355,83 +363,88 @@ class _MediaCenterState extends State<_MediaCenter> {
 
   @override
   Widget build(BuildContext context) {
-    final sessions = widget.controller.companion.mediaSessions;
-    final primary = widget.controller.companion.primaryMediaSession;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
+    return ListenableBuilder(
+      listenable: widget.controller.companion,
+      builder: (context, _) {
+        final sessions = widget.controller.companion.mediaSessions;
+        final primary = widget.controller.companion.primaryMediaSession;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Icon(Icons.graphic_eq_rounded, color: Color(0xFF7CC4FF)),
-            const SizedBox(width: 10),
-            const Text(
-              'Media',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 22,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const Spacer(),
-            IconButton(
-              tooltip: 'Close media center',
-              onPressed: widget.onClose,
-              icon: const Icon(Icons.close_rounded),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        if (primary == null)
-          Expanded(
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: const [
-                  Icon(
-                    Icons.music_off_rounded,
-                    color: Colors.white24,
-                    size: 52,
-                  ),
-                  SizedBox(height: 12),
-                  Text(
-                    'No active media session.',
-                    style: TextStyle(color: Colors.white54, fontSize: 16),
-                  ),
-                ],
-              ),
-            ),
-          )
-        else ...[
-          Expanded(
-            child: ListView(
+            Row(
               children: [
-                for (final session in sessions)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 14),
-                    child: _MediaSessionCard(
-                      session: session,
-                      onPlayPause: () => widget.controller.mediaCommand(
-                        'media.playpause',
-                        packageName: session.packageName,
-                      ),
-                      onPrevious: () => widget.controller.mediaCommand(
-                        'media.prev',
-                        packageName: session.packageName,
-                      ),
-                      onNext: () => widget.controller.mediaCommand(
-                        'media.next',
-                        packageName: session.packageName,
-                      ),
-                      onOpen: () => widget.onLaunchPackage(session.packageName),
-                    ),
+                const Icon(Icons.graphic_eq_rounded, color: Color(0xFF7CC4FF)),
+                const SizedBox(width: 10),
+                const Text(
+                  'Media',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
                   ),
-                const Divider(color: Colors.white12, height: 26),
-                _VolumePanel(controller: widget.controller),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: 'Close media center',
+                  onPressed: widget.onClose,
+                  icon: const Icon(Icons.close_rounded),
+                ),
               ],
             ),
-          ),
-        ],
-      ],
+            const SizedBox(height: 8),
+            if (primary == null)
+              Expanded(
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: const [
+                      Icon(
+                        Icons.music_off_rounded,
+                        color: Colors.white24,
+                        size: 52,
+                      ),
+                      SizedBox(height: 12),
+                      Text(
+                        'No active media session.',
+                        style: TextStyle(color: Colors.white54, fontSize: 16),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else ...[
+              Expanded(
+                child: ListView(
+                  children: [
+                    for (final session in sessions)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 14),
+                        child: _MediaSessionCard(
+                          session: session,
+                          onPlayPause: () => widget.controller.mediaCommand(
+                            'media.playpause',
+                            packageName: session.packageName,
+                          ),
+                          onPrevious: () => widget.controller.mediaCommand(
+                            'media.prev',
+                            packageName: session.packageName,
+                          ),
+                          onNext: () => widget.controller.mediaCommand(
+                            'media.next',
+                            packageName: session.packageName,
+                          ),
+                          onOpen: () => widget.onLaunchPackage(session.packageName),
+                        ),
+                      ),
+                    const Divider(color: Colors.white12, height: 26),
+                    _VolumePanel(controller: widget.controller),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 }

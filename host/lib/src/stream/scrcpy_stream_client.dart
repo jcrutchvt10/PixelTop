@@ -14,8 +14,10 @@ import 'dart:typed_data';
 import 'dart:ui' show Size;
 
 import 'package:flutter/foundation.dart' show ValueNotifier;
+import 'package:flutter/services.dart' show MethodChannel;
 
 import 'decode_worker.dart';
+import 'quality_controller.dart';
 import 'h264_decoder.dart';
 import 'texture_channel.dart';
 
@@ -69,7 +71,10 @@ const int ctrlInjectKeycode = 0;
 const int ctrlInjectText = 1;
 const int ctrlInjectTouch = 2;
 const int ctrlInjectScroll = 3;
+const int ctrlGetClipboard = 8;
 const int ctrlResizeDisplay = 21;
+const int ctrlScanFile = 22;
+const int ctrlResizeDisplayDpi = 23;
 
 Uint8List serializeInjectKeycode({required int action, required int keycode, int repeat = 0, int metastate = 0}) {
   final b = Uint8List(14);
@@ -177,6 +182,33 @@ Uint8List serializeResizeDisplay(int width, int height) {
   b[0] = ctrlResizeDisplay;
   _w16be(b, 1, width);
   _w16be(b, 3, height);
+  return b;
+}
+
+/// GET_CLIPBOARD control message (type 8): copyKey=0 (none), 1 (copy), 2 (cut).
+Uint8List serializeGetClipboard({int copyKey = 1}) {
+  return Uint8List.fromList([ctrlGetClipboard, copyKey & 0xFF]);
+}
+
+/// SCAN_FILE control message (type 22, scrcpy 5.2): triggers Android MediaScanner
+/// for a pushed file path so apps see it immediately in media pickers.
+Uint8List serializeScanFile(String remotePath) {
+  final bytes = utf8.encode(remotePath);
+  final b = Uint8List(1 + 4 + bytes.length);
+  b[0] = ctrlScanFile;
+  _w32be(b, 1, bytes.length);
+  b.setRange(5, b.length, bytes);
+  return b;
+}
+
+/// Atomic resize + density control message (type 23, AndroidDex fork server).
+/// Only sent when the server advertises `caps=resize_dpi` in its ANRDDX line.
+Uint8List serializeResizeDisplayWithDpi(int width, int height, int density) {
+  final b = Uint8List(7);
+  b[0] = ctrlResizeDisplayDpi;
+  _w16be(b, 1, width);
+  _w16be(b, 3, height);
+  _w16be(b, 5, density.clamp(120, 640));
   return b;
 }
 
@@ -377,6 +409,8 @@ class ScrcpyStreamClient {
     required this.forwardPort,
     required this.deviceId,
     required this._video,
+    this._audio,
+    this._audioStreamId,
     required this._control,
     this._decoder,
     this._worker,
@@ -405,8 +439,23 @@ class ScrcpyStreamClient {
   String? _pendingStartAppValue;
   Timer? _startAppFallback;
 
+  static const MethodChannel _audioChannel = MethodChannel('androidex/audio');
+
   final _Conn _video;
+  final _Conn? _audio;
+  final int? _audioStreamId;
   final Socket _control;
+  bool _audioMuted = false;
+  bool get audioEnabled => _audio != null;
+  bool get audioMuted => _audioMuted;
+
+  void setAudioMuted(bool muted) {
+    _audioMuted = muted;
+    final id = _audioStreamId;
+    if (id != null) {
+      unawaited(_audioChannel.invokeMethod<void>('setMuted', {'id': id, 'muted': muted}).catchError((_) {}));
+    }
+  }
   final H264Decoder? _decoder;
   final DecodeWorker? _worker;
   final AdbRunner _runAdb;
@@ -423,6 +472,7 @@ class ScrcpyStreamClient {
   /// (session packet / resize echo).
   final ValueNotifier<Size> frameSize = ValueNotifier(Size.zero);
   final StreamStats stats = StreamStats();
+  final QualityController _quality = QualityController();
   final FramePacer _pacer = FramePacer();
   bool _paused = false;
   bool get paused => _paused;
@@ -441,6 +491,28 @@ class ScrcpyStreamClient {
   bool _shedding = false;
   StreamSubscription<Map<dynamic, dynamic>>? _workerSub;
 
+  static final Map<String, String> _pushedServerSignature = {};
+  static String? _cachedServerVersion;
+
+  static Future<String> _detectServerVersion(String engineDir) async {
+    final cached = _cachedServerVersion;
+    if (cached != null) return cached;
+    try {
+      final scrcpyExe = '$engineDir${Platform.pathSeparator}scrcpy${Platform.isWindows ? '.exe' : ''}';
+      if (await File(scrcpyExe).exists()) {
+        final res = await Process.run(scrcpyExe, ['--version']).timeout(const Duration(seconds: 3));
+        // scrcpy 5.x prints "scrcpy 5.2" (two components); older builds
+        // printed "scrcpy 5.0.1". Match either.
+        final m = RegExp(r'scrcpy\s+([0-9]+(?:\.[0-9]+){1,2})').firstMatch(res.stdout.toString());
+        if (m != null) {
+          _cachedServerVersion = m.group(1)!;
+          return _cachedServerVersion!;
+        }
+      }
+    } catch (_) {}
+    return '5.2';
+  }
+
   /// Start scrcpy-server on the device and connect video+control sockets.
   /// [runAdb] executes adb argument lists (controller-owned AdbClient
   /// plumbing is intentionally not reused: this needs `push`/`forward`
@@ -451,19 +523,23 @@ class ScrcpyStreamClient {
     required String deviceId,
     required String engineDir,
     required int textureId,
-    required String startAppValue,
+    String? startAppValue,
     bool deferStartApp = false,
+    bool vdDesktopMode = false,
+    bool audioEnabled = false,
     required int displayWidth,
     required int displayHeight,
     required int density,
     required String bitrate,
     required int maxFps,
     required String imePolicy,
+    String videoCodec = 'h264',
     FrameCallback? onFrame,
     void Function(int width, int height)? onSizeChanged,
     void Function(String line)? onLog,
     void Function()? onDisconnected,
   }) async {
+    void note(String message) => onLog?.call('texture: $message');
     final random = math.Random.secure();
     final scid = random.nextInt(0x7FFFFFFF);
     final scidHex = scid.toRadixString(16).padLeft(8, '0');
@@ -472,36 +548,71 @@ class ScrcpyStreamClient {
     // dummy byte on the video socket.
     final listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final port = listener.port;
+    note('listening 127.0.0.1:$port scid=$scidHex');
 
-    // Push the server jar (idempotent; ~735KB over USB is fast).
+    // Push the server jar when missing or modified since last push on this device.
+    note('engineDir=$engineDir');
     final jar = '$engineDir${Platform.pathSeparator}scrcpy-server';
-    await runAdb(['-s', deviceId, 'push', jar, '/data/local/tmp/scrcpy-server.jar']);
+    String? jarSig;
+    try {
+      final st = await File(jar).stat();
+      jarSig = '${st.size}:${st.modified.millisecondsSinceEpoch}';
+    } catch (_) {}
+    var needPush = true;
+    if (jarSig != null && _pushedServerSignature[deviceId] == jarSig) {
+      try {
+        await runAdb(['-s', deviceId, 'shell', '[ -s /data/local/tmp/scrcpy-server.jar ]']);
+        needPush = false;
+      } catch (_) {
+        _pushedServerSignature.remove(deviceId);
+      }
+    }
+    if (needPush) {
+      await runAdb(['-s', deviceId, 'push', jar, '/data/local/tmp/scrcpy-server.jar']);
+      if (jarSig != null) _pushedServerSignature[deviceId] = jarSig;
+      note('server jar pushed');
+    } else {
+      note('server jar cached on device');
+    }
     // adb reverse argument order: <remote> <local> — device-side abstract
     // socket first, host TCP port second (getting this backwards silently
     // registers a useless forwarding and the server gets Connection refused).
     await runAdb(['-s', deviceId, 'reverse', 'localabstract:scrcpy_$scidHex', 'tcp:$port']);
+    note('adb reverse registered');
 
+    final serverVersion = await _detectServerVersion(engineDir);
+    note('server version: $serverVersion');
     final params = <String>[
       'scid=$scidHex',
       'log_level=info',
       'video_bit_rate=${_bitrateToBps(bitrate)}',
-      'audio=false',
-      'video_codec=h264',
+      if (audioEnabled) ...[
+        'audio=true',
+        'audio_codec=raw',
+      ] else
+        'audio=false',
+      'video_codec=$videoCodec',
       'max_fps=$maxFps',
       'clipboard_autosync=false',
       'new_display=${displayWidth}x$displayHeight/$density',
       'flex_display=true',
       'display_ime_policy=$imePolicy',
       'vd_destroy_content=false',
-      'vd_system_decorations=false',
+      if (vdDesktopMode) ...[
+        'vd_desktop_mode=true',
+        'vd_system_decorations=true',
+      ] else
+        'vd_system_decorations=false',
       // NOTE: no start_app param — the server Options parser rejects
       // unknown keys and dies. The app is launched via the START_APP
       // control message after connecting (see serializeStartApp).
     ];
     final shellCmd =
-        'CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.0.1 ${params.join(' ')}';
+        'CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server $serverVersion ${params.join(' ')}';
 
+    note('spawning server: $shellCmd');
     final proc = await Process.start(adbExe, ['-s', deviceId, 'shell', shellCmd]);
+    note('server spawned pid=${proc.pid}');
     const utf8Decoder = Utf8Decoder(allowMalformed: true);
     void forwardLog(String text) {
       for (final line in const LineSplitter().convert(text)) {
@@ -519,11 +630,13 @@ class ScrcpyStreamClient {
     H264Decoder? decoder;
     DecodeWorker? worker;
     try {
-      worker = await DecodeWorker.spawn(engineDir);
+      worker = await DecodeWorker.spawn(engineDir, codec: videoCodec);
     } catch (_) {
-      decoder = H264Decoder.load(engineDir);
+      decoder = H264Decoder.load(engineDir, codec: videoCodec);
     }
     _Conn videoConn;
+    _Conn? audioConn;
+    int? audioStreamId;
     Socket controlSocket;
     try {
       final acceptIter = StreamIterator<Socket>(listener);
@@ -538,12 +651,25 @@ class ScrcpyStreamClient {
       }
 
       final videoSocket = await acceptNext('video');
+      note('video socket accepted from ${videoSocket.remoteAddress.address}:${videoSocket.remotePort}');
       videoConn = _Conn(videoSocket);
       // Reverse tunnel: no dummy byte — stream starts with the 64-byte
       // device-name field on the video socket.
       final nameBytes = await videoConn.readExact(64);
       final deviceName = utf8.decode(nameBytes.where((b) => b != 0).toList(), allowMalformed: true);
+      if (audioEnabled) {
+        final audioSocket = await acceptNext('audio');
+        note('audio socket accepted');
+        audioConn = _Conn(audioSocket);
+        try {
+          final created = await _audioChannel.invokeMethod<int>('create');
+          audioStreamId = created;
+        } catch (e) {
+          note('audio output unavailable ($e); draining audio silently');
+        }
+      }
       controlSocket = await acceptNext('control');
+      note('control socket accepted');
       await listener.close();
       final client = ScrcpyStreamClient._(
         serverProcess: proc,
@@ -551,6 +677,8 @@ class ScrcpyStreamClient {
         forwardPort: port,
         deviceId: deviceId,
         video: videoConn,
+        audio: audioConn,
+        audioStreamId: audioStreamId,
         control: controlSocket,
         decoder: decoder,
         worker: worker,
@@ -565,22 +693,31 @@ class ScrcpyStreamClient {
       client.deviceName = deviceName;
       client.stats.maxFps = maxFps;
       client._attachWorker();
-      if (deferStartApp) {
-        // The VD was just created at a provisional size; the window layer
-        // flushes START_APP after the first bounds commit resizes the VD
-        // to the actual card size. Starting earlier makes apps that cache
-        // their initial surface/metrics (e.g. React Native) render forever
-        // stretched into the resized display. Backstop flush in case the
-        // layer never commits.
-        client._pendingStartAppValue = startAppValue;
-        client._startAppFallback = Timer(const Duration(milliseconds: 1500), client.flushStartApp);
-      } else {
-        client._send(serializeStartApp(startAppValue));
+      if (startAppValue != null && startAppValue.isNotEmpty) {
+        if (deferStartApp) {
+          // The VD was just created at a provisional size; the window layer
+          // flushes START_APP after the first bounds commit resizes the VD
+          // to the actual card size. Starting earlier makes apps that cache
+          // their initial surface/metrics (e.g. React Native) render forever
+          // stretched into the resized display. Backstop flush in case the
+          // layer never commits.
+          client._pendingStartAppValue = startAppValue;
+          client._startAppFallback = Timer(const Duration(milliseconds: 1500), client.flushStartApp);
+        } else {
+          client._send(serializeStartApp(startAppValue));
+        }
       }
       unawaited(client._videoLoop());
+      if (audioConn != null) {
+        unawaited(client._audioLoop());
+      }
       unawaited(client._controlDrain());
       return client;
     } catch (e) {
+      _pushedServerSignature.remove(deviceId);
+      try {
+        decoder?.close();
+      } catch (_) {}
       try {
         await worker?.close();
       } catch (_) {}
@@ -615,7 +752,14 @@ class ScrcpyStreamClient {
     if (_disposed) return;
     if ((msg['gen'] as int? ?? -1) != _gen) return; // stale generation
     _inFlight = math.max(0, _inFlight - 1);
-    stats.decodeMicros += (msg['micros'] as int? ?? 0);
+    final micros = msg['micros'] as int? ?? 0;
+    stats.decodeMicros += micros;
+    if (micros > 0) {
+      final nextFps = _quality.sample(micros);
+      if (nextFps != null && nextFps < stats.targetFps) {
+        setTargetFps(nextFps);
+      }
+    }
     if (msg['type'] != 'frame') return;
     if (_paused) {
       stats.framesSkippedPaused++;
@@ -728,6 +872,13 @@ class ScrcpyStreamClient {
           frameHeight = info.height;
           frameSize.value = Size(info.width.toDouble(), info.height.toDouble());
           onSizeChanged?.call(info.width, info.height);
+          // clientResized: the encoder just applied a client resize; the
+          // next packets belong to a stale geometry until the new config
+          // packet arrives. Drop until the config resyncs (same shed path).
+          if (info.clientResized) {
+            _shedding = true;
+            stats.framesShed++;
+          }
           continue;
         }
         final payload = await _video.readExact(info.size);
@@ -745,6 +896,7 @@ class ScrcpyStreamClient {
           if (info.isConfig) _shedding = false;
           if (_shedding) {
             stats.framesShed++;
+            _quality.sample(0, framesShedThisTick: 1);
             continue;
           }
           if (_inFlight >= kMaxDecodeInFlight) {
@@ -786,21 +938,54 @@ class ScrcpyStreamClient {
     }
   }
 
+  Completer<String?>? _clipboardCompleter;
+
+  /// Drains raw PCM S16LE 48kHz stereo packets from scrcpy's audio socket and
+  /// forwards them to the native Win32 waveOut player on `androidex/audio`.
+  Future<void> _audioLoop() async {
+    final audio = _audio;
+    if (audio == null) return;
+    try {
+      final codecBytes = await audio.readExact(4); // 'raw\0' or 0 on disabled
+      final codecId = _u32be(codecBytes, 0);
+      if (codecId == 0 || codecId == 1) return;
+      while (!_disposed) {
+        final header = await audio.readExact(12);
+        final info = parseStreamPacketHeader(header);
+        if (info.size == 0) continue;
+        final pcm = await audio.readExact(info.size);
+        final streamId = _audioStreamId;
+        if (streamId != null && !_paused && !_audioMuted && !info.isConfig) {
+          unawaited(
+            _audioChannel.invokeMethod<void>('pushPcm', {'id': streamId, 'pcm': pcm}).catchError((_) {}),
+          );
+        }
+      }
+    } catch (_) {
+      // Closed/disposed or audio disabled on device.
+    }
+  }
+
   /// Drain device->client messages (clipboard/acks) so the control socket
-  /// never back-pressures the server. Clipboard text is dropped for now
-  /// (autosync off; explicit paste goes through the companion).
+  /// never back-pressures the server. When an explicit pull-clipboard request
+  /// is pending (`Ctrl+Shift+C`), delivers the text to its completer.
   Future<void> _controlDrain() async {
     final conn = _Conn(_control);
     try {
       while (!_disposed) {
         final type = (await conn.readExact(1))[0];
         switch (type) {
-          case 0: // clipboard: sequence u64 + length u32 + utf8 text
-            await conn.readExact(8);
+          case 0: // clipboard: length u32 + utf8 text (device_msg.c)
             final lenBytes = await conn.readExact(4);
             final len = _u32be(lenBytes, 0);
             if (len > 1 << 20) return;
-            await conn.readExact(len);
+            final textBytes = len == 0 ? Uint8List(0) : await conn.readExact(len);
+            final text = utf8.decode(textBytes, allowMalformed: true);
+            final pending = _clipboardCompleter;
+            if (pending != null && !pending.isCompleted) {
+              _clipboardCompleter = null;
+              pending.complete(text);
+            }
             break;
           case 1: // clipboard ack: sequence u64
             await conn.readExact(8);
@@ -820,6 +1005,32 @@ class ScrcpyStreamClient {
     }
   }
 
+  /// On-demand clipboard pull from the Android device (`Ctrl+Shift+C`).
+  /// When [copy] is true, sends COPY_KEY_COPY so the focused Android selection
+  /// is copied first before returning the device clipboard text.
+  Future<String?> requestClipboard({bool copy = true}) async {
+    if (_disposed) return null;
+    final prev = _clipboardCompleter;
+    if (prev != null && !prev.isCompleted) prev.complete(null);
+    final c = Completer<String?>();
+    _clipboardCompleter = c;
+    _send(serializeGetClipboard(copyKey: copy ? 1 : 0));
+    try {
+      return await c.future.timeout(const Duration(milliseconds: 1200), onTimeout: () {
+        if (identical(_clipboardCompleter, c)) _clipboardCompleter = null;
+        return null;
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Ask the Android device to MediaScan a newly pushed file path.
+  void scanFile(String remotePath) {
+    if (_disposed || remotePath.isEmpty) return;
+    _send(serializeScanFile(remotePath));
+  }
+
   void _send(Uint8List bytes) {
     if (_disposed) return;
     try {
@@ -827,7 +1038,15 @@ class ScrcpyStreamClient {
     } catch (_) {}
   }
 
-  void injectTouch({required int action, required int pointerId, required int x, required int y, double pressure = 1.0}) {
+  void injectTouch({
+    required int action,
+    required int pointerId,
+    required int x,
+    required int y,
+    double pressure = 1.0,
+    int actionButton = 0,
+    int buttons = 0,
+  }) {
     stats.touchCount++;
     stats.lastInputAt = DateTime.now();
     _send(serializeInjectTouch(
@@ -838,6 +1057,8 @@ class ScrcpyStreamClient {
       screenW: frameWidth,
       screenH: frameHeight,
       pressure: pressure,
+      actionButton: actionButton,
+      buttons: buttons,
     ));
   }
 
@@ -908,9 +1129,52 @@ class ScrcpyStreamClient {
     _send(serializeStartApp(pending));
   }
 
-  void resizeDisplay(int width, int height) {
+  int? _lastResizeW;
+  int? _lastResizeH;
+  int? _lastResizeDpi;
+
+  /// True once the server's `ANRDDX` line advertises `caps=resize_dpi`,
+  /// enabling atomic `TYPE_RESIZE_DISPLAY_DPI` (23) without `adb wm density`.
+  bool supportsAtomicResizeDpi = false;
+
+  void resizeDisplay(int width, int height, {int? density}) {
     if (width < 2 || height < 2) return;
-    _send(serializeResizeDisplay(width, height));
+    _lastResizeW = width;
+    _lastResizeH = height;
+    if (density != null && density > 0) {
+      _lastResizeDpi = density.clamp(120, 640);
+    }
+    if (supportsAtomicResizeDpi && _lastResizeDpi != null) {
+      _send(serializeResizeDisplayWithDpi(width, height, _lastResizeDpi!));
+    } else {
+      _send(serializeResizeDisplay(width, height));
+    }
+  }
+
+  /// Re-send the last RESIZE_DISPLAY once the server reports the display.
+  /// The server ignores resize requests that arrive before its capture
+  /// initializes (log: "resize request ... before initialization ignored"),
+  /// which used to strand the display at the 1920x1080 launch size while
+  /// the window was smaller - permanent upscaled, blurry content. Three
+  /// staggered attempts cover slow encoder reconfiguration.
+  void resendResizeAfterDisplayReady() {
+    final w = _lastResizeW;
+    final h = _lastResizeH;
+    final dpi = _lastResizeDpi;
+    if (w == null || h == null) return;
+    onLog?.call('texture: resend resize ${w}x$h${dpi != null ? '/$dpi' : ''} after display ready');
+    const delays = [400, 1200, 3000];
+    for (final ms in delays) {
+      Timer(Duration(milliseconds: ms), () {
+        if (_disposed) return;
+        onLog?.call('texture: resize display -> ${w}x$h${dpi != null ? '/$dpi' : ''}');
+        if (supportsAtomicResizeDpi && dpi != null) {
+          _send(serializeResizeDisplayWithDpi(w, h, dpi));
+        } else {
+          _send(serializeResizeDisplay(w, h));
+        }
+      });
+    }
   }
 
   Future<void> dispose() async {
@@ -919,6 +1183,12 @@ class ScrcpyStreamClient {
     try {
       await _video.close();
     } catch (_) {}
+    try {
+      await _audio?.close();
+    } catch (_) {}
+    if (_audioStreamId != null) {
+      unawaited(_audioChannel.invokeMethod<void>('dispose', {'id': _audioStreamId}).catchError((_) {}));
+    }
     try {
       _control.destroy();
     } catch (_) {}

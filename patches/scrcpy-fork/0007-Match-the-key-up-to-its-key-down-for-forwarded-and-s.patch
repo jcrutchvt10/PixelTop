@@ -1,7 +1,7 @@
-From 4a29d337c933eef1c50557f80206461d709071ab Mon Sep 17 00:00:00 2001
+From 55d590238f76e6e66ae6279b61a44cb407f97250 Mon Sep 17 00:00:00 2001
 From: MohamadSabree8 <mohamadsabree8@gmail.com>
 Date: Mon, 2 Nov 2026 13:43:51 +0200
-Subject: [PATCH 08/10] Match the key-up to its key-down for forwarded and
+Subject: [PATCH 07/11] Match the key-up to its key-down for forwarded and
  swallowed keys
 
 The shortcut branch classifies each edge of a chord from that edge's own
@@ -31,7 +31,7 @@ read as one branch instead of computing a value and discarding it.
  4 files changed, 146 insertions(+), 28 deletions(-)
 
 diff --git a/app/src/input_manager.c b/app/src/input_manager.c
-index 8737691..7ff6c41 100644
+index 87376917..7ff6c41a 100644
 --- a/app/src/input_manager.c
 +++ b/app/src/input_manager.c
 @@ -415,15 +415,41 @@ sc_input_manager_process_key(struct sc_input_manager *im,
@@ -123,7 +123,7 @@ index 8737691..7ff6c41 100644
  }
  
 diff --git a/app/src/pending_key.c b/app/src/pending_key.c
-index e94ce9f..da4daf5 100644
+index e94ce9f9..da4daf5b 100644
 --- a/app/src/pending_key.c
 +++ b/app/src/pending_key.c
 @@ -25,7 +25,8 @@ sc_pending_keys_init(struct sc_pending_keys *pks) {
@@ -179,7 +179,7 @@ index e94ce9f..da4daf5 100644
      }
  }
 diff --git a/app/src/pending_key.h b/app/src/pending_key.h
-index 36b8321..4c98f41 100644
+index 36b8321c..4c98f411 100644
 --- a/app/src/pending_key.h
 +++ b/app/src/pending_key.h
 @@ -26,7 +26,10 @@
@@ -219,7 +219,7 @@ index 36b8321..4c98f41 100644
 +
  #endif
 diff --git a/app/tests/test_pending_key.c b/app/tests/test_pending_key.c
-index e236917..7e660d9 100644
+index e236917a..7e660d99 100644
 --- a/app/tests/test_pending_key.c
 +++ b/app/tests/test_pending_key.c
 @@ -11,22 +11,47 @@ static void test_put_take(void) {

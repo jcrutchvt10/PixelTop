@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -30,6 +31,7 @@ class SettingsDialog extends StatefulWidget {
 
 class _SettingsDialogState extends State<SettingsDialog> {
   int _selectedTab = 0;
+  bool _showAuthToken = false;
   final _customWallpaperController = TextEditingController();
 
   DexController get controller => widget.controller;
@@ -49,38 +51,45 @@ class _SettingsDialogState extends State<SettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    final compact = screen.width < 820;
+    final maxW = math.min(880.0, math.max(520.0, screen.width - 48));
+    final maxH = math.min(620.0, math.max(380.0, screen.height - 48));
     return Dialog(
       backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 40, vertical: 32),
+      insetPadding: EdgeInsets.symmetric(horizontal: compact ? 16 : 40, vertical: compact ? 16 : 32),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 880, maxHeight: 620),
-        child: FrostedPanel(
-          padding: EdgeInsets.zero,
-          radius: 24,
-          glassOpacity: settings.glassOpacity,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _buildSidebar(),
-              const VerticalDivider(
-                width: 1,
-                thickness: 1,
-                color: Colors.white12,
-              ),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.all(28),
-                  child: _buildContent(),
+        constraints: BoxConstraints(maxWidth: maxW, maxHeight: maxH),
+        child: ListenableBuilder(
+          listenable: Listenable.merge([controller, controller.companion, settings]),
+          builder: (context, _) => FrostedPanel(
+            padding: EdgeInsets.zero,
+            radius: 24,
+            glassOpacity: settings.glassOpacity,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildSidebar(compact: compact),
+                const VerticalDivider(
+                  width: 1,
+                  thickness: 1,
+                  color: Colors.white12,
                 ),
-              ),
-            ],
+                Expanded(
+                  child: Padding(
+                    padding: EdgeInsets.all(compact ? 18 : 28),
+                    child: _buildContent(),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildSidebar() {
+  Widget _buildSidebar({bool compact = false}) {
     const tabs = [
       (Icons.phone_android_rounded, 'Device'),
       (Icons.palette_rounded, 'Personalization'),
@@ -91,7 +100,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     ];
 
     return Container(
-      width: 220,
+      width: compact ? 176 : 220,
       padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 12),
       // Transparent Material so the ListTiles paint ink/selection above the
       // frosted panel instead of being hidden by its DecoratedBox.
@@ -363,9 +372,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
                       _metricChip(
                         Icons.wifi_rounded,
                         'Wi‑Fi',
-                        controller.companion.wifiName.isNotEmpty
-                            ? controller.companion.wifiName
-                            : 'Connected',
+                        !controller.companion.wifi
+                            ? 'Off'
+                            : (controller.companion.wifiName.isNotEmpty
+                                ? controller.companion.wifiName
+                                : 'On'),
                       ),
                       _metricChip(
                         Icons.hub_rounded,
@@ -388,14 +399,26 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ),
           ),
           const SizedBox(height: 12),
+          if (controller.deviceRooted) ...[
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: FilledButton.tonalIcon(
+                onPressed: controller.busy ? null : () => unawaited(controller.installKernelSuModule()),
+                icon: const Icon(Icons.admin_panel_settings_rounded, size: 18),
+                label: const Text('Install KernelSU AndroidDesktopWM Module'),
+              ),
+            ),
+          ],
           Wrap(
             spacing: 12,
             runSpacing: 12,
             children: [
               OutlinedButton.icon(
                 onPressed: () async {
-                  final pair = await showPairDialog(context);
-                  if (pair != null) {
+                  final services = await controller.discoverWirelessTargets();
+                  if (!mounted) return;
+                  final pair = await showPairDialog(context, services: services);
+                  if (pair != null && pair.hostPort.isNotEmpty && pair.code.isNotEmpty) {
                     await controller.pairWireless(pair.hostPort, pair.code);
                   }
                 },
@@ -404,12 +427,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
               ),
               OutlinedButton.icon(
                 onPressed: () async {
-                  final addr = await showTextInputDialog(
-                    context,
-                    title: 'Connect over Wi‑Fi',
-                    label: 'IP:Port',
-                    hint: '192.168.1.50:5555',
-                  );
+                  final services = await controller.discoverWirelessTargets();
+                  if (!mounted) return;
+                  final addr = await showConnectDialog(context, services: services);
                   if (addr != null && addr.isNotEmpty) {
                     await controller.connectWireless(addr);
                   }
@@ -520,12 +540,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
               ),
               const SizedBox(width: 10),
               OutlinedButton.icon(
-                onPressed: () {
-                  final picked = Win32FileDialog.pickImage(title: 'Choose a wallpaper');
-                  if (picked == null) return;
+                onPressed: () async {
+                  final picked = await Win32FileDialog.pickImageAsync(
+                    title: 'Choose a wallpaper',
+                    ownerHwnd: Win32WindowService.findHostWindow(),
+                  );
+                  if (!mounted || picked == null) return;
                   _customWallpaperController.text = picked;
-                  settings.update(preset: WallpaperPreset.custom, customPath: picked);
-                  setState(() {});
+                  await settings.update(preset: WallpaperPreset.custom, customPath: picked);
+                  if (mounted) setState(() {});
                 },
                 icon: const Icon(Icons.folder_open_rounded, size: 18),
                 label: const Text('Browse…'),
@@ -668,7 +691,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ),
           const SizedBox(height: 8),
           const Text(
-            'scrcpy forwards device audio in real-time over the USB/Wi-Fi tunnel using direct low-latency Opus/AAC streaming to your PC sound output.',
+            'scrcpy forwards device audio in real-time over the USB/Wi-Fi tunnel using direct low-latency Opus/AAC streaming to your PC sound output (Embedded window mode; Texture mode forwards video only).',
             style: TextStyle(fontSize: 13, color: Colors.white70),
           ),
         ],
@@ -699,21 +722,22 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ),
           ),
           const SizedBox(height: 6),
-          const Text(
-            'Match phone mirrors your device\'s primary DPI (recommended — prevents text clipping in apps like JanitorAI and keeps HiDPI displays crisp).',
-            style: TextStyle(fontSize: 12, color: Colors.white60),
-          ),
-          const SizedBox(height: 10),
-          const Text(
-            'Auto keeps ~1280 logical px wide and re-applies density live on window resize: small windows shrink the UI (more fits), large windows grow it.',
-            style: TextStyle(fontSize: 12, color: Colors.white60),
+          Builder(
+            builder: (context) {
+              final dpr = MediaQuery.devicePixelRatioOf(context);
+              final pct = (dpr * 100).round();
+              final autoDpi = autoDpiForHostDpr(dpr, scaleFactor: settings.androidScaleFactor);
+              return Text(
+                'Auto (recommended) matches your Windows monitor DPI live ($pct% -> $autoDpi dpi) and updates automatically when moved between monitors. Resizing a window reflows Android apps instead of zooming them.',
+                style: const TextStyle(fontSize: 12, color: Colors.white60),
+              );
+            },
           ),
           const SizedBox(height: 10),
           SegmentedButton<int>(
             segments: const [
+              ButtonSegment(value: DesktopSettingsService.densityAuto, label: Text('Auto (DPI)')),
               ButtonSegment(value: DesktopSettingsService.densityMatchPhone, label: Text('Match phone')),
-              ButtonSegment(value: DesktopSettingsService.densityAuto, label: Text('Auto')),
-              ButtonSegment(value: 120, label: Text('75%')),
               ButtonSegment(value: 160, label: Text('100%')),
               ButtonSegment(value: 240, label: Text('150%')),
               ButtonSegment(value: 320, label: Text('200%')),
@@ -721,20 +745,59 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ],
             selected: {
               const {
-                DesktopSettingsService.densityMatchPhone,
                 DesktopSettingsService.densityAuto,
-                120,
+                DesktopSettingsService.densityMatchPhone,
                 160,
                 240,
                 320,
                 480,
               }.contains(settings.displayDensity)
                   ? settings.displayDensity
-                  : DesktopSettingsService.densityMatchPhone,
+                  : DesktopSettingsService.densityAuto,
             },
             onSelectionChanged: (set) {
               settings.update(density: set.first);
               unawaited(controller.applyDensityToOpenWindows());
+              setState(() {});
+            },
+          ),
+          if (settings.displayDensity == DesktopSettingsService.densityAuto) ...[
+            const SizedBox(height: 14),
+            Text(
+              'Android Auto-DPI Fine-Tune (${(settings.androidScaleFactor * 100).round()}%)',
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.white),
+            ),
+            Slider(
+              value: settings.androidScaleFactor,
+              min: 0.75,
+              max: 1.5,
+              divisions: 15,
+              label: '${(settings.androidScaleFactor * 100).round()}%',
+              onChanged: (v) {
+                settings.update(androidScaleFactor: v);
+                unawaited(controller.applyDensityToOpenWindows());
+                setState(() {});
+              },
+            ),
+          ],
+          const SizedBox(height: 14),
+          Text(
+            'Desktop Shell UI Scale (${(settings.uiScale * 100).round()}%)',
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Fine-tunes Flutter desktop chrome and text size on top of Windows DPI scaling.',
+            style: TextStyle(fontSize: 12, color: Colors.white60),
+          ),
+          Slider(
+            value: settings.uiScale,
+            min: 0.85,
+            max: 1.25,
+            divisions: 8,
+            label: '${(settings.uiScale * 100).round()}%',
+            onChanged: (v) {
+              settings.update(uiScale: v);
               setState(() {});
             },
           ),
@@ -803,14 +866,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ),
           const SizedBox(height: 6),
           const Text(
-            'Embedded reuses native scrcpy windows docked into the shell. Texture (experimental) decodes the stream in-process into Flutter textures — same phone-parallel behavior, no native child windows. Applies to newly launched windows.',
+            'Texture (default) decodes the stream in-process into Flutter textures — same phone-parallel behavior, no native child windows, no SetParent/focus hooks. Embedded reuses native scrcpy windows docked into the shell and remains as a diagnostic fallback. Applies to newly launched windows.',
             style: TextStyle(fontSize: 12, color: Colors.white60),
           ),
           const SizedBox(height: 10),
           SegmentedButton<String>(
             segments: const [
+              ButtonSegment(value: 'texture', label: Text('Texture (default)')),
               ButtonSegment(value: 'embedded', label: Text('Embedded (native)')),
-              ButtonSegment(value: 'texture', label: Text('Texture (experimental)')),
             ],
             selected: {settings.renderMode},
             onSelectionChanged: (set) {
@@ -858,9 +921,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
           const SizedBox(height: 10),
           SegmentedButton<String>(
             segments: const [
-              ButtonSegment(value: 'h264', label: Text('H.264 (Compat)')),
-              ButtonSegment(value: 'h265', label: Text('H.265 (Efficient)')),
-              ButtonSegment(value: 'av1', label: Text('AV1 (Pixel 9)')),
+              ButtonSegment(value: 'auto', label: Text('Auto (Pixel 9 HEVC)')),
+              ButtonSegment(value: 'h264', label: Text('H.264')),
+              ButtonSegment(value: 'h265', label: Text('H.265')),
+              ButtonSegment(value: 'av1', label: Text('AV1')),
             ],
             selected: {settings.videoCodec},
             onSelectionChanged: (set) {
@@ -981,8 +1045,28 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ),
           const SizedBox(height: 6),
           const Text(
-            'Hidden keeps the Android soft keyboard from popping up inside app windows — type with your PC keyboard. Applies to newly launched app windows.',
+            'Hidden keeps the Android soft keyboard from popping up inside app windows - type with your PC keyboard. Applies to newly launched app windows.',
             style: TextStyle(fontSize: 12, color: Colors.white60),
+          ),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            value: settings.launchInDesktop,
+            title: const Text('Launch apps in the full desktop', style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
+            subtitle: const Text('Tapping an app opens it inside one shared DeX-style Android desktop instead of a separate window per app. Default off: apps open as individual windows; turn on for the single-desktop (DeX) experience.', style: TextStyle(color: Colors.white60, fontSize: 12)),
+            onChanged: (value) {
+              settings.update(launchDesktop: value);
+              setState(() {});
+            },
+          ),
+          SwitchListTile.adaptive(
+            contentPadding: EdgeInsets.zero,
+            value: settings.uhidInput,
+            title: const Text('UHID keyboard & mouse (experimental)', style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
+            subtitle: const Text('Delivers PC keystrokes and pointer as a real HID device - better for CJK composition, right-click menus and modifiers. Not scoped to one display: while an Android window has focus, keys reach it. Android window focus still required. Applies to newly launched windows.', style: TextStyle(color: Colors.white60, fontSize: 12)),
+            onChanged: (value) {
+              settings.update(uhid: value);
+              setState(() {});
+            },
           ),
         ],
       ),
@@ -1043,7 +1127,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    'Port: 18765  •  Model: ${comp.deviceModel.isEmpty ? "Pixel 9 Pro XL" : comp.deviceModel}',
+                    'Port: 18765  •  Model: ${comp.deviceModel.isEmpty ? (controller.selected?.model ?? "Unknown") : comp.deviceModel}',
                     style: const TextStyle(fontSize: 13, color: Colors.white70),
                   ),
                   const SizedBox(height: 12),
@@ -1124,6 +1208,67 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 label: const Text('Reconnect Companion Service'),
               ),
             ],
+          ),
+          const SizedBox(height: 20),
+          Card(
+            color: Colors.white.withValues(alpha: 0.06),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Companion Auth Token',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Auto-delivered to the companion over ADB. Copy only when pairing manually; rotate if compromised.',
+                    style: TextStyle(fontSize: 12, color: Colors.white60),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SelectableText(
+                          settings.companionAuthToken.isEmpty
+                              ? '(disabled)'
+                              : (_showAuthToken
+                                  ? settings.companionAuthToken
+                                  : '•' * settings.companionAuthToken.length),
+                          style: const TextStyle(fontFamily: 'monospace', fontSize: 12, color: Colors.white),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: _showAuthToken ? 'Hide token' : 'Show token',
+                        icon: Icon(_showAuthToken ? Icons.visibility_off_rounded : Icons.visibility_rounded, size: 18),
+                        onPressed: () => setState(() => _showAuthToken = !_showAuthToken),
+                      ),
+                      IconButton(
+                        tooltip: 'Copy token',
+                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        onPressed: settings.companionAuthToken.isEmpty
+                            ? null
+                            : () async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                await Clipboard.setData(ClipboardData(text: settings.companionAuthToken));
+                                if (mounted) {
+                                  messenger.showSnackBar(const SnackBar(content: Text('Auth token copied')));
+                                }
+                              },
+                      ),
+                      const SizedBox(width: 6),
+                      OutlinedButton.icon(
+                        onPressed: () => controller.rotateCompanionAuthToken(),
+                        icon: const Icon(Icons.vpn_key_rounded, size: 16),
+                        label: const Text('Rotate'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
           ),
         ],
       ),

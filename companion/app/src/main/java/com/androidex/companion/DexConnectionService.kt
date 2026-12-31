@@ -9,7 +9,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,6 +19,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -25,11 +28,18 @@ class DexConnectionService : Service() {
 
     private val tag = "DexConnectionService"
     private val running = AtomicBoolean(false)
+    @Volatile
     private var socket: WebSocket? = null
+    @Volatile
     private var backoffMillis = 1000L
     private val lastPongAt = AtomicLong(0L)
-    private val watchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val reconnectHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
+            .build()
+    }
     private val reconnectRunnable = Runnable {
         if (!running.get()) return@Runnable
         if (socket != null) return@Runnable // already connecting/connected
@@ -47,12 +57,14 @@ class DexConnectionService : Service() {
             if (last > 0L && System.currentTimeMillis() - last > 45_000L) {
                 Log.w(tag, "companion watchdog: no pong/frame for 45s, reconnecting")
                 sendLog("warn", "watchdog: no pong/frame for 45s, reconnecting")
+                lastPongAt.set(0L)
                 socket?.cancel()
                 socket = null
+                stopPollers()
+                notifyConnectionChanged(false)
                 scheduleReconnect()
-                return
             }
-            watchdogHandler.postDelayed(this, 15_000L)
+            mainHandler.postDelayed(this, 15_000L)
         }
     }
 
@@ -69,19 +81,47 @@ class DexConnectionService : Service() {
         startForeground(NOTIFICATION_ID, buildNotification())
     }
 
+    private fun startPollers() {
+        if (::stateReporter.isInitialized) stateReporter.start()
+        if (::mediaBridge.isInitialized) mediaBridge.start()
+        if (::displayFocusReporter.isInitialized) displayFocusReporter.start()
+    }
+
+    private fun stopPollers() {
+        if (::stateReporter.isInitialized) stateReporter.stop()
+        if (::mediaBridge.isInitialized) mediaBridge.stop()
+        if (::displayFocusReporter.isInitialized) displayFocusReporter.stop()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             running.set(false)
-            watchdogHandler.removeCallbacks(watchdog)
-            stateReporter.stop()
-            mediaBridge.stop()
-            appCatalogBridge.stop()
-            displayFocusReporter.stop()
+            mainHandler.removeCallbacksAndMessages(null)
+            stopPollers()
+            if (::appCatalogBridge.isInitialized) appCatalogBridge.stop()
             sendJson(JSONObject().put("type", "companion.disconnected"))
             socket?.close(1000, "host requested stop")
             socket = null
+            notifyConnectionChanged(false)
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_RECONNECT) {
+            val token = intent.getStringExtra("auth_token")?.trim().orEmpty()
+            if (token.isNotEmpty()) {
+                CompanionPrefs.setAuthToken(this, token)
+            }
+            running.set(true)
+            backoffMillis = 1000L
+            mainHandler.removeCallbacks(reconnectRunnable)
+            socket?.close(1000, "reconnect requested")
+            socket = null
+            stopPollers()
+            notifyConnectionChanged(false)
+            connect()
+            mainHandler.removeCallbacks(watchdog)
+            mainHandler.postDelayed(watchdog, 15_000L)
+            return START_STICKY
         }
         // Auth token delivered by the host as an intent extra on each
         // (re)start; persist it and rotate the socket so the new token is
@@ -90,32 +130,43 @@ class DexConnectionService : Service() {
         if (token.isNotEmpty() && token != CompanionPrefs.authToken(this)) {
             CompanionPrefs.setAuthToken(this, token)
             if (running.get()) {
+                backoffMillis = 1000L
+                mainHandler.removeCallbacks(reconnectRunnable)
                 socket?.close(1000, "auth token updated")
                 socket = null
-                scheduleReconnect()
+                stopPollers()
+                notifyConnectionChanged(false)
+                connect()
+                return START_STICKY
             }
         }
         if (running.compareAndSet(false, true)) {
-            stateReporter.start()
-            mediaBridge.start()
-            displayFocusReporter.start()
             connect()
-            watchdogHandler.removeCallbacks(watchdog)
-            watchdogHandler.postDelayed(watchdog, 15_000L)
+            mainHandler.removeCallbacks(watchdog)
+            mainHandler.postDelayed(watchdog, 15_000L)
+        } else if (socket == null) {
+            // Explicit re-start while waiting on exponential backoff: connect immediately.
+            backoffMillis = 1000L
+            mainHandler.removeCallbacks(reconnectRunnable)
+            connect()
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
         running.set(false)
-        watchdogHandler.removeCallbacks(watchdog)
-        if (::stateReporter.isInitialized) stateReporter.stop()
-        if (::mediaBridge.isInitialized) mediaBridge.stop()
+        mainHandler.removeCallbacksAndMessages(null)
+        stopPollers()
         if (::appCatalogBridge.isInitialized) appCatalogBridge.stop()
-        if (::displayFocusReporter.isInitialized) displayFocusReporter.stop()
+        if (::displayFocusReporter.isInitialized) displayFocusReporter.shutdown()
         sendJson(JSONObject().put("type", "companion.disconnected"))
         socket?.close(1000, "service destroyed")
         socket = null
+        notifyConnectionChanged(false)
+        try {
+            httpClient.dispatcher.executorService.shutdown()
+            httpClient.connectionPool.evictAll()
+        } catch (_: Exception) {}
         if (instance === this) {
             instance = null
         }
@@ -148,23 +199,17 @@ class DexConnectionService : Service() {
         if (socket != null) return
         val url = CompanionPrefs.hostUrl(this)
         Log.i(tag, "connecting to $url")
-        val client = OkHttpClient.Builder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(15, TimeUnit.SECONDS)
-            .build()
         val request = Request.Builder().url(url).build()
-        socket = client.newWebSocket(request, BridgeListener(url))
+        socket = httpClient.newWebSocket(request, BridgeListener(url))
     }
 
     private fun scheduleReconnect() {
         if (!running.get()) return
         val delay = backoffMillis
         backoffMillis = (backoffMillis * 2).coerceAtMost(30_000L)
-        // Coalesce: one pending reconnect at a time. removeCallbacks only
-        // matches callbacks posted through the same Handler instance, so
-        // this must reuse reconnectHandler (not a fresh Handler per call).
-        reconnectHandler.removeCallbacks(reconnectRunnable)
-        reconnectHandler.postDelayed(reconnectRunnable, delay)
+        // Coalesce: one pending reconnect at a time.
+        mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.postDelayed(reconnectRunnable, delay)
     }
 
     private inner class BridgeListener(private val url: String) : WebSocketListener() {
@@ -177,8 +222,14 @@ class DexConnectionService : Service() {
             lastPongAt.set(System.currentTimeMillis())
             Log.i(tag, "connected to $url")
             sendHello(webSocket)
-            stateReporter.sendAll()
-            appCatalogBridge.sendCatalog()
+            mainHandler.post {
+                if (socket !== webSocket || !running.get()) return@post
+                startPollers()
+                stateReporter.sendAll()
+                mediaBridge.syncAll()
+                DexNotificationListenerService.syncActiveNotifications()
+                notifyConnectionChanged(true)
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -194,6 +245,10 @@ class DexConnectionService : Service() {
             Log.i(tag, "closed: $code $reason")
             if (socket !== webSocket) return // stale socket; current one unaffected
             socket = null
+            mainHandler.post {
+                stopPollers()
+                notifyConnectionChanged(false)
+            }
             scheduleReconnect()
         }
 
@@ -201,6 +256,10 @@ class DexConnectionService : Service() {
             Log.w(tag, "connection failed: ${t.message}")
             if (socket !== webSocket) return // stale socket; current one unaffected
             socket = null
+            mainHandler.post {
+                stopPollers()
+                notifyConnectionChanged(false)
+            }
             scheduleReconnect()
         }
     }
@@ -228,10 +287,14 @@ class DexConnectionService : Service() {
                 lastPongAt.set(System.currentTimeMillis())
                 sendJson(JSONObject().put("type", "device.pong").put("nonce", message.optString("nonce")))
             }
-            "volume.set" -> handleVolumeSet(message)
-            "clipboard.set" -> handleClipboardSet(message)
-            "notification.clear_all" -> DexNotificationListenerService.clearAllNotifications()
-            "notification.reply" -> {
+            "volume.set" -> mainHandler.post { handleVolumeSet(message) }
+            "clipboard.set" -> mainHandler.post { handleClipboardSet(message) }
+            "notification.clear_all" -> mainHandler.post { DexNotificationListenerService.clearAllNotifications() }
+            "notification.cancel" -> mainHandler.post {
+                val key = message.optString("key")
+                if (key.isNotBlank()) DexNotificationListenerService.cancelNotificationByKey(key)
+            }
+            "notification.reply" -> mainHandler.post {
                 val ok = DexNotificationListenerService.reply(
                     message.optString("key"),
                     message.optString("text"),
@@ -271,14 +334,28 @@ class DexConnectionService : Service() {
 
     private fun handleClipboardSet(message: JSONObject) {
         val text = message.optString("text")
+        val nonce = message.optString("nonce")
+        fun sendAck(ok: Boolean) {
+            val ack = JSONObject().put("type", "clipboard.ack").put("ok", ok)
+            if (nonce.isNotBlank()) ack.put("nonce", nonce)
+            sendJson(ack)
+        }
         if (text.isEmpty()) {
             Log.w(tag, "clipboard.set ignored: empty text")
             sendLog("warn", "clipboard.set ignored: empty text")
+            sendAck(false)
             return
         }
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("Android Desktop", text))
-        Log.i(tag, "clipboard.set: ${text.length} chars")
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("Android Desktop", text))
+            Log.i(tag, "clipboard.set: ${text.length} chars")
+            sendAck(true)
+        } catch (e: Exception) {
+            Log.w(tag, "clipboard.set failed: ${e.message}")
+            sendLog("warn", "clipboard.set failed: ${e.message}")
+            sendAck(false)
+        }
     }
 
     private fun handleVolumeSet(message: JSONObject) {
@@ -311,11 +388,30 @@ class DexConnectionService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.androidex.companion.ACTION_STOP"
+        const val ACTION_RECONNECT = "com.androidex.companion.ACTION_RECONNECT"
         private const val CHANNEL_ID = "android_dex_status"
         private const val NOTIFICATION_ID = 42
 
         @Volatile
         private var instance: DexConnectionService? = null
+
+        private val connectionListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
+
+        fun addConnectionListener(listener: (Boolean) -> Unit) {
+            connectionListeners.add(listener)
+        }
+
+        fun removeConnectionListener(listener: (Boolean) -> Unit) {
+            connectionListeners.remove(listener)
+        }
+
+        private fun notifyConnectionChanged(connected: Boolean) {
+            for (listener in connectionListeners) {
+                try {
+                    listener(connected)
+                } catch (_: Exception) {}
+            }
+        }
 
         fun send(payload: JSONObject): Boolean = instance?.sendJson(payload) ?: false
 
@@ -326,9 +422,24 @@ class DexConnectionService : Service() {
             context.startForegroundService(Intent(context, DexConnectionService::class.java))
         }
 
+        fun reconnect(context: Context) {
+            val intent = Intent(context, DexConnectionService::class.java).setAction(ACTION_RECONNECT)
+            try {
+                context.startForegroundService(intent)
+            } catch (_: Exception) {
+                try {
+                    context.startService(intent)
+                } catch (_: Exception) {}
+            }
+        }
+
         fun stop(context: Context) {
             val intent = Intent(context, DexConnectionService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: IllegalStateException) {
+                context.stopService(Intent(context, DexConnectionService::class.java))
+            }
         }
     }
 }

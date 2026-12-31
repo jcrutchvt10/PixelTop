@@ -1,7 +1,7 @@
-From d91f7117cf8d0c0445eebe808ebb1b15912a62b4 Mon Sep 17 00:00:00 2001
+From 3e453574184516683a2ce005c90e764e53019208 Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 13:19:13 -0500
-Subject: [PATCH 03/10] androiddex: flex-display follows embedder window size
+Subject: [PATCH 03/11] androiddex: flex-display follows embedder window size
 
 ---
  ANDROIDDEX-FORK.md |  3 +++
@@ -9,7 +9,7 @@ Subject: [PATCH 03/10] androiddex: flex-display follows embedder window size
  2 files changed, 21 insertions(+), 8 deletions(-)
 
 diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
-index 01ef820..fe43bdb 100644
+index 01ef820e..fe43bdbd 100644
 --- a/ANDROIDDEX-FORK.md
 +++ b/ANDROIDDEX-FORK.md
 @@ -17,6 +17,9 @@ when the upstream protocol is not enough.
@@ -23,7 +23,7 @@ index 01ef820..fe43bdb 100644
  No protocol, wire-format, or option changes yet. The server APK under
  `release/` is expected to be wire-compatible with upstream v5.0.1 clients; do
 diff --git a/app/src/screen.c b/app/src/screen.c
-index e2fa9d2..3709291 100644
+index e2fa9d27..3709291a 100644
 --- a/app/src/screen.c
 +++ b/app/src/screen.c
 @@ -910,15 +910,25 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,

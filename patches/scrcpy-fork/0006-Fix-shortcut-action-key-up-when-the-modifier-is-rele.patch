@@ -1,7 +1,7 @@
-From 9de483cda09886e3e0bc174a9a91e15229a34378 Mon Sep 17 00:00:00 2001
+From edab06e704887cab45cbe7b0026ae5beb76ded05 Mon Sep 17 00:00:00 2001
 From: MohamadSabree8 <mohamadsabree8@gmail.com>
 Date: Mon, 2 Nov 2026 13:43:09 +0200
-Subject: [PATCH 07/10] Fix shortcut action key-up when the modifier is
+Subject: [PATCH 06/11] Fix shortcut action key-up when the modifier is
  released first
 
 A shortcut action is injected on key-down and closed on key-up. If the
@@ -39,7 +39,7 @@ change.
  create mode 100644 app/tests/test_pending_key.c
 
 diff --git a/app/meson.build b/app/meson.build
-index ecb1f0b..77abe9a 100644
+index ecb1f0be..77abe9a0 100644
 --- a/app/meson.build
 +++ b/app/meson.build
 @@ -28,6 +28,7 @@ src = [
@@ -62,7 +62,7 @@ index ecb1f0b..77abe9a 100644
              'tests/test_orientation.c',
              'src/options.c',
 diff --git a/app/src/input_manager.c b/app/src/input_manager.c
-index fa5e715..8737691 100644
+index fa5e7152..87376917 100644
 --- a/app/src/input_manager.c
 +++ b/app/src/input_manager.c
 @@ -49,6 +49,8 @@ sc_input_manager_init(struct sc_input_manager *im,
@@ -233,7 +233,7 @@ index fa5e715..8737691 100644
      if (sc_fps_counter_is_started(fps_counter)) {
          sc_fps_counter_stop(fps_counter);
 diff --git a/app/src/input_manager.h b/app/src/input_manager.h
-index c986cbc..b390b9f 100644
+index c986cbc5..b390b9f2 100644
 --- a/app/src/input_manager.h
 +++ b/app/src/input_manager.h
 @@ -11,6 +11,7 @@
@@ -255,7 +255,7 @@ index c986cbc..b390b9f 100644
  struct sc_input_manager_params {
 diff --git a/app/src/pending_key.c b/app/src/pending_key.c
 new file mode 100644
-index 0000000..e94ce9f
+index 00000000..e94ce9f9
 --- /dev/null
 +++ b/app/src/pending_key.c
 @@ -0,0 +1,74 @@
@@ -335,7 +335,7 @@ index 0000000..e94ce9f
 +}
 diff --git a/app/src/pending_key.h b/app/src/pending_key.h
 new file mode 100644
-index 0000000..36b8321
+index 00000000..36b8321c
 --- /dev/null
 +++ b/app/src/pending_key.h
 @@ -0,0 +1,57 @@
@@ -398,7 +398,7 @@ index 0000000..36b8321
 +#endif
 diff --git a/app/tests/test_pending_key.c b/app/tests/test_pending_key.c
 new file mode 100644
-index 0000000..e236917
+index 00000000..e236917a
 --- /dev/null
 +++ b/app/tests/test_pending_key.c
 @@ -0,0 +1,122 @@

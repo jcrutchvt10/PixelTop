@@ -1,9 +1,9 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:androidex_host/src/stream/h264_decoder.dart';
 import 'package:androidex_host/src/stream/scrcpy_stream_client.dart';
 import 'package:androidex_host/ui/texture_window_content.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -160,9 +160,20 @@ void main() {
       expect(printableTextForKey(character: '', keyLabel: 'x'), 'x');
     });
 
-    test('non-printable / composition returns null', () {
+    test('non-printable / composition returns null, emoji passes as single rune', () {
       expect(printableTextForKey(character: null, keyLabel: 'Shift'), isNull);
       expect(printableTextForKey(character: 'ab', keyLabel: 'a'), isNull);
+      expect(printableTextForKey(character: '😀', keyLabel: ''), '😀');
+    });
+  });
+
+  group('androidKeycodeForLogicalKey', () {
+    test('maps alphanumeric, function and shortcut keys', () {
+      expect(androidKeycodeForLogicalKey(LogicalKeyboardKey.keyA), 29);
+      expect(androidKeycodeForLogicalKey(LogicalKeyboardKey.keyC), 31);
+      expect(androidKeycodeForLogicalKey(LogicalKeyboardKey.keyV), 50);
+      expect(androidKeycodeForLogicalKey(LogicalKeyboardKey.digit0), 7);
+      expect(androidKeycodeForLogicalKey(LogicalKeyboardKey.f1), 131);
     });
   });
 

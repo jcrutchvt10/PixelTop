@@ -102,7 +102,7 @@ $Version = Join-Path $OutRoot 'BUILD-INFO.txt'
 Android Desktop distribution
 Built: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')
 Host: Flutter Windows release (Android Desktop.exe)
-Engine: dist/scrcpy-win64 (scrcpy 5.0.1 fork)
+Engine: dist/scrcpy-win64 (scrcpy 5.2 fork)
 Companion: $CompanionName
 "@ | Set-Content -LiteralPath $Version -Encoding ASCII
 

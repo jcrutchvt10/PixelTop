@@ -10,7 +10,7 @@ library;
 /// Protocol revision. Integer, bumped on any breaking frame change.
 ///
 /// Must equal `version` in `protocol/fixtures/manifest.json`.
-const int protocolVersion = 1;
+const int protocolVersion = 2;
 
 /// Capabilities the companion advertises in `companion.hello`.
 ///
@@ -22,6 +22,8 @@ const List<String> companionCapabilities = <String>[
   'ping',
   'media',
   'state',
+  'shell-rpc',
+  'clipboard',
 ];
 
 /// The first frame the host sends after the companion connects.

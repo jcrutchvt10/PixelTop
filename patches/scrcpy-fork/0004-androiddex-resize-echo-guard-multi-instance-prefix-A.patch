@@ -1,7 +1,7 @@
-From d3a829a97b02146dc262f09008236e56a435e95a Mon Sep 17 00:00:00 2001
+From 5f07509a0eabccd5cf615bead0153a67bed9d554 Mon Sep 17 00:00:00 2001
 From: AndroidDexOpen <androiddexopen@localhost>
 Date: Fri, 27 Nov 2026 22:34:12 -0500
-Subject: [PATCH 04/10] androiddex: resize echo guard, multi-instance & prefix,
+Subject: [PATCH 04/11] androiddex: resize echo guard, multi-instance & prefix,
  ANRDDX log line
 
 ---
@@ -13,7 +13,7 @@ Subject: [PATCH 04/10] androiddex: resize echo guard, multi-instance & prefix,
  5 files changed, 63 insertions(+), 7 deletions(-)
 
 diff --git a/ANDROIDDEX-FORK.md b/ANDROIDDEX-FORK.md
-index fe43bdb..3769c48 100644
+index fe43bdbd..3769c48a 100644
 --- a/ANDROIDDEX-FORK.md
 +++ b/ANDROIDDEX-FORK.md
 @@ -19,11 +19,31 @@ when the upstream protocol is not enough.
@@ -53,7 +53,7 @@ index fe43bdb..3769c48 100644
  ## How to rebuild
  
 diff --git a/app/src/screen.c b/app/src/screen.c
-index 3709291..b435c18 100644
+index 3709291a..b435c18f 100644
 --- a/app/src/screen.c
 +++ b/app/src/screen.c
 @@ -914,8 +914,20 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
@@ -79,7 +79,7 @@ index 3709291..b435c18 100644
          }
          return;
 diff --git a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
-index 55d6e11..4320899 100644
+index 55d6e11b..4320899a 100644
 --- a/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
 +++ b/server/src/main/java/com/genymobile/scrcpy/control/Controller.java
 @@ -777,6 +777,14 @@ public class Controller implements AsyncProcessor, VirtualDisplayListener {
@@ -110,7 +110,7 @@ index 55d6e11..4320899 100644
  
      private int getStartAppDisplayId() {
 diff --git a/server/src/main/java/com/genymobile/scrcpy/device/Device.java b/server/src/main/java/com/genymobile/scrcpy/device/Device.java
-index aac4043..44e03c0 100644
+index aac4043b..44e03c0e 100644
 --- a/server/src/main/java/com/genymobile/scrcpy/device/Device.java
 +++ b/server/src/main/java/com/genymobile/scrcpy/device/Device.java
 @@ -300,6 +300,10 @@ public final class Device {
@@ -139,10 +139,10 @@ index aac4043..44e03c0 100644
          Bundle options = null;
          if (Build.VERSION.SDK_INT >= AndroidVersions.API_26_ANDROID_8_0) {
 diff --git a/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java b/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java
-index d45e941..6fed0a3 100644
+index 732fbb16..3eafeaa7 100644
 --- a/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java
 +++ b/server/src/main/java/com/genymobile/scrcpy/video/NewDisplayCapture.java
-@@ -242,6 +242,10 @@ public class NewDisplayCapture extends SurfaceCapture {
+@@ -260,6 +260,10 @@ public class NewDisplayCapture extends SurfaceCapture {
              setCurrentVirtualDisplay(vd); // used for client resize
              int virtualDisplayId = vd.getDisplay().getDisplayId();
              Ln.i("New display: " + displaySize.getWidth() + "x" + displaySize.getHeight() + "/" + dpi + " (id=" + virtualDisplayId + ")");
