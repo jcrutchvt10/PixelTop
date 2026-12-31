@@ -239,7 +239,12 @@ class DesktopSettingsService extends ChangeNotifier {
         hostWinH = (json['hostWinH'] as num?)?.toInt() ?? 0;
         hostWinMonitor = json['hostWinMonitor']?.toString() ?? '';
         focusHintDismissed = json['focusHintDismissed'] == true;
-        // v6: texture becomes the default renderer; pre-v6 settings that
+        // v8: migrate pre-v8 hardcoded 'h264' default to 'auto' so Pixel 8/9/10
+        // automatically benefit from hardware HEVC (while preserving explicit
+        // user choices in v8+).
+        if (settingsVersion < 8 && videoCodec == 'h264') {
+          videoCodec = 'auto';
+        }
         // stored the old default 'embedded' are migrated to 'texture'.
         final storedRender = json['renderMode']?.toString();
         renderMode = (settingsVersion < 6)
@@ -329,7 +334,7 @@ class DesktopSettingsService extends ChangeNotifier {
     try {
       final f = _file();
       final map = {
-        'settingsVersion': 7,
+        'settingsVersion': 8,
         'wallpaperPreset': wallpaperPreset.name,
         'customImagePath': customImagePath,
         'displayDensity': displayDensity,

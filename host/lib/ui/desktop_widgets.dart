@@ -578,6 +578,15 @@ class _AppDrawerState extends State<AppDrawer> {
                           controller: _search,
                           autofocus: true,
                           onChanged: widget.controller.setQuery,
+                          onSubmitted: (_) {
+                            final matches = [
+                              ...widget.controller.userApps,
+                              ...widget.controller.systemApps,
+                            ];
+                            if (matches.isNotEmpty) {
+                              widget.onLaunch(matches.first);
+                            }
+                          },
                           decoration: InputDecoration(
                             prefixIcon: const Icon(
                               Icons.search_rounded,
@@ -697,11 +706,33 @@ class _AppDrawerState extends State<AppDrawer> {
             mainAxisSpacing: 6,
           ),
           delegate: SliverChildBuilderDelegate(
-            (context, index) => AppIconTile(
-              app: apps[index],
-              size: tileSize,
-              onLaunch: () => widget.onLaunch(apps[index]),
-            ),
+            (context, index) {
+              final app = apps[index];
+              return GestureDetector(
+                onSecondaryTapDown: (d) async {
+                  final pinned = DesktopSettingsService.instance.isPinned(app.package);
+                  final overlayBox = Overlay.of(context).context.findRenderObject() as RenderBox;
+                  final choice = await showMenu<String>(
+                    context: context,
+                    position: RelativeRect.fromRect(d.globalPosition & const Size(48, 48), Offset.zero & overlayBox.size),
+                    items: [
+                      PopupMenuItem(
+                        value: 'pin',
+                        child: Text(pinned ? 'Unpin from desktop' : 'Pin to desktop'),
+                      ),
+                    ],
+                  );
+                  if (choice == 'pin') {
+                    await DesktopSettingsService.instance.togglePinned(app.package);
+                  }
+                },
+                child: AppIconTile(
+                  app: app,
+                  size: tileSize,
+                  onLaunch: () => widget.onLaunch(app),
+                ),
+              );
+            },
             childCount: apps.length,
           ),
         ),

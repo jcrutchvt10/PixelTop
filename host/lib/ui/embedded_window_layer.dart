@@ -258,10 +258,15 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> with WidgetsB
 
   DexController get controller => widget.controller;
 
+  void _handleSnapCommand(dynamic kind) {
+    if (kind is WindowSnapKind) _snapFocusedWindow(kind);
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    controller.onSnapFocusedWindow = _handleSnapCommand;
     _loadBounds();
     final host = Win32WindowService.findHostWindow();
     if (host != null) {
@@ -362,6 +367,9 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> with WidgetsB
 
   @override
   void dispose() {
+    if (identical(controller.onSnapFocusedWindow, _handleSnapCommand)) {
+      controller.onSnapFocusedWindow = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     _dpiChangeTimer?.cancel();
     _retryTimer?.cancel();
@@ -845,6 +853,22 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> with WidgetsB
     setState(() => _hidden[window.id] = hidden);
   }
 
+  void _snapFocusedWindow(WindowSnapKind kind) {
+    final w = controller.focusedWindow;
+    if (w == null || _canvasSize == Size.zero) return;
+    if (kind == WindowSnapKind.maximize) {
+      _toggleMaximize(w, _canvasSize);
+      return;
+    }
+    final current = (_bounds[w.id] ?? _defaultBounds(w, canvas: _canvasSize)).copyWith(
+      maximized: false,
+      y: 0,
+      height: math.max(300.0, _canvasSize.height - 80),
+    );
+    final snapped = snappedBounds(current, _canvasSize, kind);
+    _setBounds(w, snapped);
+  }
+
   void _toggleMaximize(RunningWindow window, Size canvas) {
     final current = _bounds[window.id] ?? _defaultBounds(window, canvas: canvas);
     final next = current.maximized
@@ -944,6 +968,20 @@ class _EmbeddedWindowLayerState extends State<EmbeddedWindowLayer> with WidgetsB
                 },
                 onPaste: () => controller.pasteToFocusedWindow(),
                 onCopy: () => controller.copyFromFocusedWindow(),
+                onBack: () {
+                  final sc = window.streamClient;
+                  if (sc != null) {
+                    sc.injectKeycode(action: 0, keycode: 4);
+                    sc.injectKeycode(action: 1, keycode: 4);
+                  } else {
+                    controller.setFocusedWindow(window.id);
+                    unawaited(controller.sendNavKey(AndroidKeycodes.back));
+                  }
+                },
+                onSnap: (kind) {
+                  controller.setFocusedWindow(window.id);
+                  _snapFocusedWindow(kind);
+                },
                 onClose: () {
                   // Default: close returns the app to the phone. Shift+click
                   // (or a per-app preference) quits it outright.
@@ -1025,6 +1063,8 @@ class _EmbeddedWindowCard extends StatefulWidget {
     required this.onLaunchAnotherInstance,
     this.onPaste,
     this.onCopy,
+    this.onBack,
+    this.onSnap,
     required this.onClose,
     required this.onSendToPhone,
     required this.onPhoneBadge,
@@ -1045,6 +1085,8 @@ class _EmbeddedWindowCard extends StatefulWidget {
   final VoidCallback onLaunchAnotherInstance;
   final VoidCallback? onPaste;
   final VoidCallback? onCopy;
+  final VoidCallback? onBack;
+  final ValueChanged<WindowSnapKind>? onSnap;
   final VoidCallback onClose;
   final VoidCallback onSendToPhone;
   final bool onPhoneBadge;
@@ -1130,11 +1172,20 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
           child: Text(widget.window.streamClient == null ? 'Stream stats (embedded: n/a)' : 'Stream stats…'),
         ),
         const PopupMenuDivider(),
+        const PopupMenuItem<String>(value: 'snap_left', child: Text('Tile left half (Ctrl+Alt+←)')),
+        const PopupMenuItem<String>(value: 'snap_right', child: Text('Tile right half (Ctrl+Alt+→)')),
+        const PopupMenuDivider(),
         const PopupMenuItem<String>(value: 'instance', child: Text('Launch another instance')),
       ],
     );
     if (!mounted || result == null) return;
     switch (result) {
+      case 'snap_left':
+        widget.onSnap?.call(WindowSnapKind.leftHalf);
+        return;
+      case 'snap_right':
+        widget.onSnap?.call(WindowSnapKind.rightHalf);
+        return;
       case 'fill_window':
         await prefs.setFillWindow(package, !fill);
         // Apply immediately to this open window without restarting the app.
@@ -1276,6 +1327,7 @@ class _EmbeddedWindowCardState extends State<_EmbeddedWindowCard> {
             _TitleBar(
               window: widget.window,
               maximized: _bounds.maximized,
+              onBack: widget.onBack,
               onDragStart: (position) {
                 _dragOrigin = position;
                 _dragBounds = _bounds;
@@ -1357,6 +1409,7 @@ class _TitleBar extends StatelessWidget {
   const _TitleBar({
     required this.window,
     required this.maximized,
+    this.onBack,
     required this.onDragStart,
     required this.onDragUpdate,
     required this.onDragEnd,
@@ -1370,6 +1423,7 @@ class _TitleBar extends StatelessWidget {
 
   final RunningWindow window;
   final bool maximized;
+  final VoidCallback? onBack;
   final ValueChanged<Offset> onDragStart;
   final ValueChanged<Offset> onDragUpdate;
   final VoidCallback onDragEnd;
@@ -1404,6 +1458,12 @@ class _TitleBar extends StatelessWidget {
         ),
         child: Row(
           children: [
+            if (onBack != null)
+              _TitleButton(
+                icon: Icons.arrow_back_rounded,
+                tooltip: 'Back (Ctrl+Backspace)',
+                onPressed: onBack!,
+              ),
             const Icon(Icons.android_rounded, size: 18, color: Color(0xFF7CC4FF)),
             const SizedBox(width: 8),
             Expanded(

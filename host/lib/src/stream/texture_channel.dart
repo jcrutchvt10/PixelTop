@@ -16,6 +16,40 @@ class TextureChannel {
     return id;
   }
 
+  /// Creates a zero-copy D3D11VA + DXGI shared-handle GPU surface texture
+  /// (`kFlutterDesktopGpuSurfaceTexture`) backed by a native C++ decode thread.
+  /// Returns null when unavailable so callers fall back to [create].
+  static Future<int?> createGpu({required String engineDir, required String codec}) async {
+    try {
+      return await _channel.invokeMethod<int>('createGpu', <String, Object?>{
+        'engineDir': engineDir,
+        'codec': codec,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<bool> pushPacket(int textureId, Uint8List packet, {required bool isConfig}) async {
+    final ok = await _channel.invokeMethod<bool>('pushPacket', <String, Object?>{
+      'id': textureId,
+      'packet': packet,
+      'config': isConfig,
+    });
+    return ok ?? false;
+  }
+
+  static Future<void> flushGpu(int textureId) {
+    return _channel.invokeMethod<void>('flushGpu', <String, Object?>{'id': textureId});
+  }
+
+  static Future<void> setGpuPaused(int textureId, bool paused) {
+    return _channel.invokeMethod<void>('setGpuPaused', <String, Object?>{
+      'id': textureId,
+      'paused': paused,
+    });
+  }
+
   static Future<void> pushFrame(int textureId, Uint8List rgba, int width, int height) {
     return _channel.invokeMethod<void>('pushFrame', <String, Object?>{
       'id': textureId,

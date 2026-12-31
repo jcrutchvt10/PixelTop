@@ -207,6 +207,12 @@ class _AndroidDesktopScreenState extends State<AndroidDesktopScreen> {
                 controller.cycleFocusedWindow(),
             const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): () =>
                 controller.cycleFocusedWindow(reverse: true),
+            const SingleActivator(LogicalKeyboardKey.arrowLeft, control: true, alt: true): () =>
+                controller.snapFocusedWindow(WindowSnapKind.leftHalf),
+            const SingleActivator(LogicalKeyboardKey.arrowRight, control: true, alt: true): () =>
+                controller.snapFocusedWindow(WindowSnapKind.rightHalf),
+            const SingleActivator(LogicalKeyboardKey.arrowUp, control: true, alt: true): () =>
+                controller.snapFocusedWindow(WindowSnapKind.maximize),
             const SingleActivator(LogicalKeyboardKey.keyQ, control: true): () {
               final w = controller.focusedWindow;
               if (w != null) _closeWindowFromShell(w);

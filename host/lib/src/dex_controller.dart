@@ -156,6 +156,14 @@ class DexController extends ChangeNotifier {
     });
   }
 
+  /// Hook set by [EmbeddedWindowLayer] so shell-level shortcuts
+  /// (`Ctrl+Alt+Left/Right/Up`) can tile/maximize the focused window.
+  void Function(dynamic kind)? onSnapFocusedWindow;
+
+  void snapFocusedWindow(dynamic kind) {
+    onSnapFocusedWindow?.call(kind);
+  }
+
   /// Cycles keyboard/z-order focus across open windows (`Ctrl+Tab`).
   void cycleFocusedWindow({bool reverse = false}) {
     final wins = openWindows;
@@ -1081,6 +1089,15 @@ Get-CimInstance Win32_Process -Filter "Name='scrcpy.exe'" |
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
     if (text == null || text.isEmpty) {
       statusMessage = 'PC clipboard is empty.';
+      notifyListeners();
+      return;
+    }
+    // Texture windows paste directly over scrcpy's control socket (atomic,
+    // Unicode/emoji/CJK-safe, zero Companion dependency).
+    final sc = window.streamClient;
+    if (sc != null) {
+      sc.setClipboard(text, paste: true);
+      statusMessage = 'Pasted into ${window.package ?? 'focused window'}.';
       notifyListeners();
       return;
     }

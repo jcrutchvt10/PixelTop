@@ -396,7 +396,10 @@ class ScrcpyManager {
         final width = s.displayWidth.clamp(1280, 3840);
         final height = s.displayHeight.clamp(720, 2160);
         final density = (densityOverride ?? s.resolvedDensity(vdWidthPx: width, hostDpr: hostDpr)).clamp(120, 480);
-        final textureId = await TextureChannel.create();
+        final codec = s.resolvedCodec(deviceModel: deviceModel);
+        final gpuTex = await TextureChannel.createGpu(engineDir: engine.directory, codec: codec);
+        final useGpu = gpuTex != null;
+        final textureId = gpuTex ?? await TextureChannel.create();
         createdTextureId = textureId;
 
         Future<String> runAdb(List<String> args) async {
@@ -440,6 +443,7 @@ class ScrcpyManager {
           deviceId: deviceId,
           engineDir: engine.directory,
           textureId: textureId,
+          gpuZeroCopy: useGpu,
           vdDesktopMode: true,
           audioEnabled: s.audioEnabled,
           displayWidth: width,
@@ -448,7 +452,7 @@ class ScrcpyManager {
           bitrate: _resolveBitrate(s, width, height, hostDpr: hostDpr ?? 1.0),
           maxFps: hostRefreshFps(),
           imePolicy: s.imePolicy,
-          videoCodec: s.resolvedCodec(deviceModel: deviceModel),
+          videoCodec: codec,
           onLog: handleLog,
           onSizeChanged: (w, h) => _appendLog('texture-desktop: video frame ${w}x$h'),
         );
@@ -534,7 +538,10 @@ class ScrcpyManager {
           width = s.displayWidth.clamp(640, 3840);
           height = s.displayHeight.clamp(480, 2160);
         }
-        final textureId = await TextureChannel.create();
+        final codec = s.resolvedCodec(deviceModel: deviceModel);
+        final gpuTex = await TextureChannel.createGpu(engineDir: engine.directory, codec: codec);
+        final useGpu = gpuTex != null;
+        final textureId = gpuTex ?? await TextureChannel.create();
         createdTextureId = textureId;
 
         Future<String> runAdb(List<String> args) async {
@@ -585,6 +592,7 @@ class ScrcpyManager {
           deviceId: deviceId,
           engineDir: engine.directory,
           textureId: textureId,
+          gpuZeroCopy: useGpu,
           startAppValue: _startAppValue(package, forceStop: forceStop, multiInstance: multiInstance),
           deferStartApp: true,
           audioEnabled: audioEnabledOverride ?? s.audioEnabled,
@@ -594,7 +602,7 @@ class ScrcpyManager {
           bitrate: _resolveBitrate(s, width, height, hostDpr: hostDpr ?? 1.0),
           maxFps: hostRefreshFps(),
           imePolicy: imePolicyOverride ?? s.imePolicy,
-          videoCodec: s.resolvedCodec(deviceModel: deviceModel),
+          videoCodec: codec,
           onLog: handleLog,
           // Stream frame size changes are the ground truth for "did the VD
           // actually follow the window"; log them for sharpness debugging.
@@ -625,7 +633,7 @@ class ScrcpyManager {
         }
         _windows[id] = running;
         Win32Job.instance.assignChild(client.serverProcess.pid);
-        _appendLog('> texture-stream $package scid=${client.scid.toRadixString(16).padLeft(8, '0')} texture=$textureId fps=${client.maxFps} density=$density');
+        _appendLog('> texture-stream $package scid=${client.scid.toRadixString(16).padLeft(8, '0')} texture=$textureId gpu=$useGpu codec=$codec fps=${client.maxFps} density=$density');
         unawaited(client.serverProcess.exitCode.then((code) {
           running.exitCode = code;
           running.lifecycle = WindowLifecycle.closed;

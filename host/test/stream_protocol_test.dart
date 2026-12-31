@@ -234,4 +234,37 @@ void main() {
       expect(serializeResetVideo(), [17]);
     });
   });
+
+  group('clipboard, scan-file & atomic resize+dpi control messages', () {
+    test('serializeGetClipboard encodes copyKey (none/copy/cut)', () {
+      expect(serializeGetClipboard(copyKey: 0), [8, 0]);
+      expect(serializeGetClipboard(copyKey: 1), [8, 1]);
+      expect(serializeGetClipboard(copyKey: 2), [8, 2]);
+    });
+
+    test('serializeSetClipboard encodes 14-byte header + UTF-8 payload', () {
+      final msg = serializeSetClipboard(text: 'Hi', paste: true, sequence: 7);
+      expect(msg.length, 16);
+      expect(msg[0], 9); // TYPE_SET_CLIPBOARD
+      expect(msg[8], 7); // sequence low byte
+      expect(msg[9], 1); // paste = true
+      expect(msg.sublist(10, 14), [0, 0, 0, 2]); // length = 2
+      expect(msg.sublist(14), [0x48, 0x69]); // 'Hi'
+    });
+
+    test('serializeScanFile encodes 4-byte length + UTF-8 path', () {
+      final msg = serializeScanFile('/sdcard/a.png');
+      expect(msg[0], 22);
+      expect(msg.length, 1 + 4 + 13);
+    });
+
+    test('serializeResizeDisplayWithDpi encodes 7-byte type 23 packet', () {
+      final msg = serializeResizeDisplayWithDpi(1920, 1080, 400);
+      expect(msg.length, 7);
+      expect(msg[0], 23);
+      expect((msg[1] << 8) | msg[2], 1920);
+      expect((msg[3] << 8) | msg[4], 1080);
+      expect((msg[5] << 8) | msg[6], 400);
+    });
+  });
 }

@@ -460,6 +460,106 @@ void FlutterWindow::HandleTextureMethodCall(
     if (auto* p = std::get_if<int32_t>(&v)) return *p;
     return 0;
   };
+  if (call.method_name() == "createGpu") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (!args) {
+      result->Success();
+      return;
+    }
+    std::wstring engine_dir_w;
+    std::string codec = "h264";
+    auto dir_it = args->find(EncodableValue("engineDir"));
+    if (dir_it != args->end()) {
+      if (auto* s = std::get_if<std::string>(&dir_it->second)) {
+        if (!s->empty()) {
+          int wlen = ::MultiByteToWideChar(
+              CP_UTF8, 0, s->c_str(), static_cast<int>(s->size()), nullptr, 0);
+          if (wlen > 0) {
+            engine_dir_w.resize(static_cast<size_t>(wlen));
+            ::MultiByteToWideChar(CP_UTF8, 0, s->c_str(),
+                                  static_cast<int>(s->size()),
+                                  engine_dir_w.data(), wlen);
+          }
+        }
+      }
+    }
+    auto codec_it = args->find(EncodableValue("codec"));
+    if (codec_it != args->end()) {
+      if (auto* s = std::get_if<std::string>(&codec_it->second)) {
+        codec = *s;
+      }
+    }
+    auto dec =
+        GpuVideoDecoder::Create(texture_registrar_, engine_dir_w, codec);
+    if (!dec) {
+      result->Success();  // null -> Dart falls back cleanly to pixel-buffer
+      return;
+    }
+    const int64_t id = dec->texture_id();
+    gpu_decoders_[id] = std::move(dec);
+    result->Success(EncodableValue(id));
+    return;
+  }
+  if (call.method_name() == "pushPacket") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (!args) {
+      result->Success(EncodableValue(false));
+      return;
+    }
+    auto id_it = args->find(EncodableValue("id"));
+    auto pkt_it = args->find(EncodableValue("packet"));
+    if (id_it == args->end() || pkt_it == args->end()) {
+      result->Success(EncodableValue(false));
+      return;
+    }
+    const int64_t id = getInt64(id_it->second);
+    auto git = gpu_decoders_.find(id);
+    if (git == gpu_decoders_.end()) {
+      result->Success(EncodableValue(false));
+      return;
+    }
+    bool is_cfg = false;
+    auto cfg_it = args->find(EncodableValue("config"));
+    if (cfg_it != args->end()) {
+      if (auto* b = std::get_if<bool>(&cfg_it->second)) is_cfg = *b;
+    }
+    bool ok = false;
+    if (auto* bytes = std::get_if<std::vector<uint8_t>>(&pkt_it->second)) {
+      ok = git->second->PushPacket(
+          std::move(const_cast<std::vector<uint8_t>&>(*bytes)), is_cfg);
+    }
+    result->Success(EncodableValue(ok));
+    return;
+  }
+  if (call.method_name() == "flushGpu") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (args) {
+      auto id_it = args->find(EncodableValue("id"));
+      if (id_it != args->end()) {
+        auto git = gpu_decoders_.find(getInt64(id_it->second));
+        if (git != gpu_decoders_.end()) git->second->Flush();
+      }
+    }
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "setGpuPaused") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (args) {
+      auto id_it = args->find(EncodableValue("id"));
+      auto p_it = args->find(EncodableValue("paused"));
+      if (id_it != args->end() && p_it != args->end()) {
+        auto git = gpu_decoders_.find(getInt64(id_it->second));
+        if (git != gpu_decoders_.end()) {
+          if (auto* b = std::get_if<bool>(&p_it->second)) {
+            git->second->SetPaused(*b);
+          }
+        }
+      }
+    }
+    result->Success();
+    return;
+  }
   if (call.method_name() == "pushFrame") {
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     if (!args) {
@@ -564,6 +664,15 @@ void FlutterWindow::HandleTextureMethodCall(
       auto id_it = args->find(EncodableValue("id"));
       if (id_it != args->end()) {
         int64_t id = getInt64(id_it->second);
+        auto git = gpu_decoders_.find(id);
+        if (git != gpu_decoders_.end()) {
+          auto dec = std::move(git->second);
+          gpu_decoders_.erase(git);
+          GpuVideoDecoder::UnregisterAndDelete(texture_registrar_,
+                                               std::move(dec));
+          result->Success();
+          return;
+        }
         auto pit = texture_providers_.find(id);
         if (pit != texture_providers_.end()) {
           auto* provider = pit->second;
@@ -705,12 +814,17 @@ void FlutterWindow::OnDestroy() {
   shell_channel_.reset();
   texture_channel_.reset();
   if (texture_registrar_ != nullptr) {
+    for (auto& kv : gpu_decoders_) {
+      GpuVideoDecoder::UnregisterAndDelete(texture_registrar_,
+                                           std::move(kv.second));
+    }
     for (const auto& kv : texture_providers_) {
       FlutterDesktopTextureRegistrarUnregisterExternalTexture(
           texture_registrar_, kv.first, &FlutterWindow::TextureReleased,
           kv.second);
     }
   }
+  gpu_decoders_.clear();
   texture_providers_.clear();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;

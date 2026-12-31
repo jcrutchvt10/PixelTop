@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "gpu_video_decoder.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -108,6 +109,7 @@ class FlutterWindow : public Win32Window {
   bool close_requested_ = false;
   int64_t next_audio_id_ = 1;
   std::unordered_map<int64_t, std::unique_ptr<AudioStream>> audio_streams_;
+  std::unordered_map<int64_t, std::unique_ptr<GpuVideoDecoder>> gpu_decoders_;
   std::unordered_map<int64_t, TextureProvider*> texture_providers_;
 };
 

@@ -72,6 +72,7 @@ const int ctrlInjectText = 1;
 const int ctrlInjectTouch = 2;
 const int ctrlInjectScroll = 3;
 const int ctrlGetClipboard = 8;
+const int ctrlSetClipboard = 9;
 const int ctrlResizeDisplay = 21;
 const int ctrlScanFile = 22;
 const int ctrlResizeDisplayDpi = 23;
@@ -190,6 +191,29 @@ Uint8List serializeGetClipboard({int copyKey = 1}) {
   return Uint8List.fromList([ctrlGetClipboard, copyKey & 0xFF]);
 }
 
+/// SET_CLIPBOARD control message (type 9): sets device clipboard to [text]
+/// and optionally triggers an immediate paste (`paste: true`) atomically over
+/// the control socket (Unicode/emoji/CJK safe, zero Companion dependency).
+Uint8List serializeSetClipboard({required String text, bool paste = true, int sequence = 1}) {
+  const maxBytes = (1 << 18) - 14;
+  var bytes = utf8.encode(text);
+  if (bytes.length > maxBytes) {
+    var end = maxBytes;
+    while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+      end--;
+    }
+    bytes = bytes.sublist(0, end);
+  }
+  final b = Uint8List(14 + bytes.length);
+  b[0] = ctrlSetClipboard;
+  final seqData = ByteData(8)..setUint64(0, sequence, Endian.big);
+  b.setRange(1, 9, seqData.buffer.asUint8List());
+  b[9] = paste ? 1 : 0;
+  _w32be(b, 10, bytes.length);
+  b.setRange(14, b.length, bytes);
+  return b;
+}
+
 /// SCAN_FILE control message (type 22, scrcpy 5.2): triggers Android MediaScanner
 /// for a pushed file path so apps see it immediately in media pickers.
 Uint8List serializeScanFile(String remotePath) {
@@ -216,6 +240,7 @@ Uint8List serializeResizeDisplayWithDpi(int width, int height, int density) {
 const int kActionDown = 0;
 const int kActionUp = 1;
 const int kActionMove = 2;
+const int kActionHoverMove = 7;
 
 /// Bounded decode pipeline depth (packets sent to the worker ahead of
 /// replies). Beyond this the client sheds load via RESET_VIDEO instead
@@ -414,6 +439,7 @@ class ScrcpyStreamClient {
     required this._control,
     this._decoder,
     this._worker,
+    this.gpuZeroCopy = false,
     required this._runAdb,
     required this.textureId,
     required this.maxFps,
@@ -458,6 +484,9 @@ class ScrcpyStreamClient {
   }
   final H264Decoder? _decoder;
   final DecodeWorker? _worker;
+  /// True when packets feed the native C++ D3D11VA -> DXGI shared-handle GPU
+  /// texture directly with zero CPU YUV/RGBA frame copies.
+  final bool gpuZeroCopy;
   final AdbRunner _runAdb;
 
   FrameCallback? onFrame;
@@ -523,6 +552,7 @@ class ScrcpyStreamClient {
     required String deviceId,
     required String engineDir,
     required int textureId,
+    bool gpuZeroCopy = false,
     String? startAppValue,
     bool deferStartApp = false,
     bool vdDesktopMode = false,
@@ -561,8 +591,11 @@ class ScrcpyStreamClient {
     var needPush = true;
     if (jarSig != null && _pushedServerSignature[deviceId] == jarSig) {
       try {
-        await runAdb(['-s', deviceId, 'shell', '[ -s /data/local/tmp/scrcpy-server.jar ]']);
-        needPush = false;
+        // Use `ls -l` (no shell `[` brackets that break Windows argument quoting).
+        final out = await runAdb(['-s', deviceId, 'shell', 'ls', '-l', '/data/local/tmp/scrcpy-server.jar']);
+        if (out.contains('/data/local/tmp/scrcpy-server.jar')) {
+          needPush = false;
+        }
       } catch (_) {
         _pushedServerSignature.remove(deviceId);
       }
@@ -629,10 +662,12 @@ class ScrcpyStreamClient {
     // fall back to in-process decode if the isolate cannot spawn.
     H264Decoder? decoder;
     DecodeWorker? worker;
-    try {
-      worker = await DecodeWorker.spawn(engineDir, codec: videoCodec);
-    } catch (_) {
-      decoder = H264Decoder.load(engineDir, codec: videoCodec);
+    if (!gpuZeroCopy) {
+      try {
+        worker = await DecodeWorker.spawn(engineDir, codec: videoCodec);
+      } catch (_) {
+        decoder = H264Decoder.load(engineDir, codec: videoCodec);
+      }
     }
     _Conn videoConn;
     _Conn? audioConn;
@@ -682,6 +717,7 @@ class ScrcpyStreamClient {
         control: controlSocket,
         decoder: decoder,
         worker: worker,
+        gpuZeroCopy: gpuZeroCopy,
         runAdb: runAdb,
         textureId: textureId,
         maxFps: maxFps,
@@ -870,12 +906,18 @@ class ScrcpyStreamClient {
           _pacer.reset();
           frameWidth = info.width;
           frameHeight = info.height;
+          if (info.width == _lastResizeW && info.height == _lastResizeH) {
+            _cancelResendTimers();
+          }
           frameSize.value = Size(info.width.toDouble(), info.height.toDouble());
           onSizeChanged?.call(info.width, info.height);
           // clientResized: the encoder just applied a client resize; the
           // next packets belong to a stale geometry until the new config
           // packet arrives. Drop until the config resyncs (same shed path).
           if (info.clientResized) {
+            if (gpuZeroCopy) {
+              unawaited(TextureChannel.flushGpu(textureId).catchError((_) {}));
+            }
             _shedding = true;
             stats.framesShed++;
           }
@@ -889,6 +931,25 @@ class ScrcpyStreamClient {
           // device encoder back-pressures. Resume sends RESET_VIDEO so the
           // decoder resyncs from a fresh IDR (see setPaused).
           stats.framesSkippedPaused++;
+          continue;
+        }
+        if (gpuZeroCopy) {
+          if (info.isConfig) _shedding = false;
+          if (_shedding) {
+            stats.framesShed++;
+            continue;
+          }
+          final ok = await TextureChannel.pushPacket(textureId, payload, isConfig: info.isConfig);
+          if (!ok) {
+            _shedding = true;
+            _send(serializeResetVideo());
+            unawaited(TextureChannel.flushGpu(textureId).catchError((_) {}));
+            stats.framesShed++;
+            continue;
+          }
+          stats.framesDecoded++;
+          stats.framesPushed++;
+          stats.lastFrameAt = DateTime.now();
           continue;
         }
         if (_worker != null) {
@@ -1005,16 +1066,27 @@ class ScrcpyStreamClient {
     }
   }
 
-  /// On-demand clipboard pull from the Android device (`Ctrl+Shift+C`).
-  /// When [copy] is true, sends COPY_KEY_COPY so the focused Android selection
-  /// is copied first before returning the device clipboard text.
-  Future<String?> requestClipboard({bool copy = true}) async {
+  int _clipboardSeq = 1;
+
+  /// Sets the Android clipboard directly over the control socket and
+  /// optionally pastes immediately (`Ctrl+V`).
+  void setClipboard(String text, {bool paste = true}) {
+    if (_disposed || text.isEmpty) return;
+    stats.textCount++;
+    stats.lastInputAt = DateTime.now();
+    _send(serializeSetClipboard(text: text, paste: paste, sequence: _clipboardSeq++));
+  }
+
+  /// On-demand clipboard pull from the Android device (`Ctrl+C` / `Ctrl+X`).
+  /// `copyKey`: 0 = read only, 1 = copy selection first, 2 = cut selection first.
+  Future<String?> requestClipboard({bool copy = true, int? copyKey}) async {
     if (_disposed) return null;
     final prev = _clipboardCompleter;
     if (prev != null && !prev.isCompleted) prev.complete(null);
     final c = Completer<String?>();
     _clipboardCompleter = c;
-    _send(serializeGetClipboard(copyKey: copy ? 1 : 0));
+    final effectiveKey = copyKey ?? (copy ? 1 : 0);
+    _send(serializeGetClipboard(copyKey: effectiveKey));
     try {
       return await c.future.timeout(const Duration(milliseconds: 1200), onTimeout: () {
         if (identical(_clipboardCompleter, c)) _clipboardCompleter = null;
@@ -1023,6 +1095,23 @@ class ScrcpyStreamClient {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Forwards unpressed mouse hover movement (`ACTION_HOVER_MOVE`, pointerId=-1)
+  /// so Android WebView/Compose/React Native apps render hover states & tooltips.
+  void injectHover({required int x, required int y}) {
+    if (_disposed || frameWidth <= 0 || frameHeight <= 0) return;
+    _send(serializeInjectTouch(
+      action: kActionHoverMove,
+      pointerId: -1,
+      x: x,
+      y: y,
+      screenW: frameWidth,
+      screenH: frameHeight,
+      pressure: 0.0,
+      actionButton: 0,
+      buttons: 0,
+    ));
   }
 
   /// Ask the Android device to MediaScan a newly pushed file path.
@@ -1095,11 +1184,17 @@ class ScrcpyStreamClient {
     if (_disposed || _paused == value) return;
     _paused = value;
     stats.pauseCount++;
+    if (gpuZeroCopy) {
+      unawaited(TextureChannel.setGpuPaused(textureId, value).catchError((_) {}));
+    }
     if (!value) {
       _gen++;
       _inFlight = 0;
       _shedding = false;
       _worker?.flush();
+      if (gpuZeroCopy) {
+        unawaited(TextureChannel.flushGpu(textureId).catchError((_) {}));
+      }
       _send(serializeResetVideo());
       _pacer.reset();
       _lastPushedWidth = 0;
@@ -1132,6 +1227,14 @@ class ScrcpyStreamClient {
   int? _lastResizeW;
   int? _lastResizeH;
   int? _lastResizeDpi;
+  final List<Timer> _resendTimers = [];
+
+  void _cancelResendTimers() {
+    for (final t in _resendTimers) {
+      t.cancel();
+    }
+    _resendTimers.clear();
+  }
 
   /// True once the server's `ANRDDX` line advertises `caps=resize_dpi`,
   /// enabling atomic `TYPE_RESIZE_DISPLAY_DPI` (23) without `adb wm density`.
@@ -1151,35 +1254,39 @@ class ScrcpyStreamClient {
     }
   }
 
-  /// Re-send the last RESIZE_DISPLAY once the server reports the display.
-  /// The server ignores resize requests that arrive before its capture
-  /// initializes (log: "resize request ... before initialization ignored"),
-  /// which used to strand the display at the 1920x1080 launch size while
-  /// the window was smaller - permanent upscaled, blurry content. Three
-  /// staggered attempts cover slow encoder reconfiguration.
+  /// Re-send the last RESIZE_DISPLAY if the server's current frame size still
+  /// differs from the target. Automatically cancelled as soon as a matching
+  /// session packet arrives so zero redundant resends fire after early-resize.
   void resendResizeAfterDisplayReady() {
+    _cancelResendTimers();
     final w = _lastResizeW;
     final h = _lastResizeH;
     final dpi = _lastResizeDpi;
     if (w == null || h == null) return;
+    if (frameWidth == w && frameHeight == h) return;
     onLog?.call('texture: resend resize ${w}x$h${dpi != null ? '/$dpi' : ''} after display ready');
     const delays = [400, 1200, 3000];
     for (final ms in delays) {
-      Timer(Duration(milliseconds: ms), () {
+      _resendTimers.add(Timer(Duration(milliseconds: ms), () {
         if (_disposed) return;
+        if (frameWidth == w && frameHeight == h) {
+          _cancelResendTimers();
+          return;
+        }
         onLog?.call('texture: resize display -> ${w}x$h${dpi != null ? '/$dpi' : ''}');
         if (supportsAtomicResizeDpi && dpi != null) {
           _send(serializeResizeDisplayWithDpi(w, h, dpi));
         } else {
           _send(serializeResizeDisplay(w, h));
         }
-      });
+      }));
     }
   }
 
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _cancelResendTimers();
     try {
       await _video.close();
     } catch (_) {}

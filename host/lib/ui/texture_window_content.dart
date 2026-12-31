@@ -137,6 +137,9 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
   Timer? _scrollTimer;
   int _scrollX = 0;
   int _scrollY = 0;
+  int _lastHoverMicros = 0;
+  int _lastHoverX = -1;
+  int _lastHoverY = -1;
 
   ScrcpyStreamClient get _client => widget.client;
 
@@ -166,12 +169,41 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
     final metaDown = kb.isMetaPressed;
 
     if (event is KeyDownEvent && ctrl && !alt && !metaDown) {
-      if (shift && event.logicalKey == LogicalKeyboardKey.keyV && widget.onPaste != null) {
-        widget.onPaste!.call();
+      // Native Ctrl+V (and Ctrl+Shift+V): sync PC clipboard to device & paste
+      // atomically over the scrcpy control socket (Unicode/emoji/CJK-safe,
+      // works even when Companion is offline).
+      if (event.logicalKey == LogicalKeyboardKey.keyV) {
+        unawaited(() async {
+          final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+          if (text != null && text.isNotEmpty) {
+            _client.setClipboard(text, paste: true);
+          } else if (shift && widget.onPaste != null) {
+            widget.onPaste!.call();
+          }
+        }());
         return KeyEventResult.handled;
       }
-      if (shift && event.logicalKey == LogicalKeyboardKey.keyC && widget.onCopy != null) {
-        widget.onCopy!.call();
+      // Native Ctrl+C (and Ctrl+Shift+C): copy Android selection & pull directly
+      // onto the Windows clipboard.
+      if (event.logicalKey == LogicalKeyboardKey.keyC) {
+        unawaited(() async {
+          final text = await _client.requestClipboard(copyKey: 1);
+          if (text != null && text.isNotEmpty) {
+            await Clipboard.setData(ClipboardData(text: text));
+          } else if (shift && widget.onCopy != null) {
+            widget.onCopy!.call();
+          }
+        }());
+        return KeyEventResult.handled;
+      }
+      // Native Ctrl+X: cut Android selection & pull onto the Windows clipboard.
+      if (!shift && event.logicalKey == LogicalKeyboardKey.keyX) {
+        unawaited(() async {
+          final text = await _client.requestClipboard(copyKey: 2);
+          if (text != null && text.isNotEmpty) {
+            await Clipboard.setData(ClipboardData(text: text));
+          }
+        }());
         return KeyEventResult.handled;
       }
       if (!shift && event.logicalKey == LogicalKeyboardKey.keyQ && widget.onCloseWindow != null) {
@@ -327,6 +359,17 @@ class _TextureWindowContentState extends State<TextureWindowContent> {
               actionButton: androidBtn,
               buttons: 0,
             );
+          },
+          onPointerHover: (e) {
+            if (_downPointerButtons.isNotEmpty) return;
+            final now = DateTime.now().microsecondsSinceEpoch;
+            if (now - _lastHoverMicros < 16000) return; // cap at ~60 Hz
+            final p = _toVideo(e.localPosition, size);
+            if (p.x == _lastHoverX && p.y == _lastHoverY) return;
+            _lastHoverMicros = now;
+            _lastHoverX = p.x;
+            _lastHoverY = p.y;
+            _client.injectHover(x: p.x, y: p.y);
           },
           onPointerSignal: (e) {
             if (e is PointerScrollEvent) {
